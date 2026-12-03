@@ -194,6 +194,46 @@ class HarmonyOsAgentControllerTest {
     }
 
     @Test
+    fun `release lets journal completion return before cancelling a snapshot and handing off`() {
+        val entered = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val backend = Backend { _, attempt -> attempt.finishSuccess() }.apply {
+            capture = { stop ->
+                entered.countDown()
+                check(completed.await(5, TimeUnit.SECONDS)) { "native call did not finish" }
+                check(stop()) { "release was not observed" }
+                throw RecorderSnapshotBoundary("CANCELLED", "finished writing snapshot receipt")
+            }
+        }
+        val controller = controller(backend)
+        try {
+            val session = connect(controller)
+            val snapshot = dispatch(controller, "agent.snapshot", sessionParams(session))
+            await(entered)
+            val pending = call(controller, "agent.release", sessionParams(session))["data"]
+            assertThat(pending["handoffReady"].asBoolean()).isFalse()
+            completed.countDown()
+            val failure = org.junit.jupiter.api.assertThrows<ExecutionException> { snapshot.get(5, TimeUnit.SECONDS) }
+            assertThat(HarmonyOsAgentProtocol.error(failure.cause!!).code).isEqualTo("CANCELLED")
+            assertThat(awaitClosed(controller, session)["handoffReady"].asBoolean()).isTrue()
+        } finally { completed.countDown(); controller.close() }
+    }
+
+    @Test
+    fun `stable capture deadline permits another agent snapshot in the same session`() {
+        val backend = Backend { _, attempt -> attempt.finishSuccess() }.apply {
+            capture = { throw RecorderSnapshotBoundary("UNSTABLE_PAGE", "capture exhausted its budget during verifyHierarchy") }
+        }
+        val controller = controller(backend)
+        try {
+            val session = connect(controller)
+            assertThat(error(controller, "agent.snapshot", sessionParams(session))["code"].asText()).isEqualTo("OPERATION_TIMEOUT")
+            backend.capture = { mapOf("snapshotId" to "next") }
+            assertThat(call(controller, "agent.snapshot", sessionParams(session))["data"]["snapshotId"].asText()).isEqualTo("next")
+        } finally { controller.close() }
+    }
+
+    @Test
     fun `cleanup failure never reports handoff ready and release remains idempotent`() {
         val backend = Backend { _, attempt ->
             attempt.markRunning()
@@ -241,14 +281,14 @@ class HarmonyOsAgentControllerTest {
         val locks: Path = directory.resolve("locks")
         @Volatile var closed = false
         var closeFailure: Exception? = null
-        var capture: () -> Any = { mapOf("snapshotId" to "fixture") }
+        var capture: (() -> Boolean) -> Any = { mapOf("snapshotId" to "fixture") }
         override fun devices() = listOf("device-fixture")
         override fun withSession(config: RecorderConfig, block: (RecorderConnection) -> Unit) {
             HarmonyOsSessionSupport.withDeviceLock(config.deviceId, locks) {
                 try {
                     block(object : AgentRecorderConnection {
                         override fun executeAgentAction(parameters: JsonNode, attempt: AgentAttempt) = execute(parameters, attempt)
-                        override fun snapshot(): Any = capture()
+                        override fun snapshot(stopRequested: () -> Boolean): Any = capture(stopRequested)
                         override fun action(parameters: JsonNode): Any = error("Legacy action is not used by this fixture")
                     })
                 } finally { closed = true; closeFailure?.let { throw it } }

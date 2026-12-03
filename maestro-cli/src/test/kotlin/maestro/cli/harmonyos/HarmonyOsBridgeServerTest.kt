@@ -122,7 +122,7 @@ class HarmonyOsBridgeServerTest {
             closed = false
             try {
                 block(object : RecorderConnection {
-                    override fun snapshot(): Any { snapshots++; return mapOf("snapshotId" to "fixture") }
+                    override fun snapshot(stopRequested: () -> Boolean): Any { snapshots++; return mapOf("snapshotId" to "fixture") }
                     override fun action(parameters: JsonNode): Any {
                         actions++
                         actionFailure?.let { throw it }

@@ -71,6 +71,9 @@ class HarmonyOSDriver(
     @Volatile private var queryFailure: HdcTimeoutException? = null
     private var useDisplaySize = false
     private var lastDeviceInfo: DeviceInfo? = null
+    private var connectedPixels: Pair<Int, Int>? = null
+
+    val recorderDisplaySize: Pair<Int, Int> get() = checkNotNull(connectedPixels) { "Recorder driver is disconnected" }
     private data class HierarchySample(val root: TreeNode, val finishedAt: Long)
     private var lastHierarchy: HierarchySample? = null
 
@@ -93,6 +96,7 @@ class HarmonyOSDriver(
             val image = capture(config.commandTimeout).image
             useDisplaySize = query { device.displaySize(config.commandTimeout) } == (image.width to image.height)
             hierarchy()
+            connectedPixels = image.width to image.height
             opened = true
         } catch (error: Throwable) {
             device.disconnect()
@@ -103,6 +107,7 @@ class HarmonyOSDriver(
     @Synchronized
     override fun close() {
         opened = false
+        connectedPixels = null
         lastHierarchy = null
         lastDeviceInfo = null
         val current = recording
@@ -253,7 +258,12 @@ class HarmonyOSDriver(
     override fun contentDescriptor(excludeKeyboardElements: Boolean): TreeNode {
         requireOpen()
         if (excludeKeyboardElements) unsupported("excluding keyboard elements from the hierarchy")
-        return query { device.hierarchy(config.commandTimeout).also { lastHierarchy = HierarchySample(it, System.nanoTime()) } }
+        return contentDescriptor(config.commandTimeout)
+    }
+
+    fun contentDescriptor(timeout: Duration): TreeNode {
+        requireOpen()
+        return query { device.hierarchy(minOf(timeout, config.commandTimeout)).also { lastHierarchy = HierarchySample(it, System.nanoTime()) } }
     }
 
     override fun queryOnDeviceElements(query: OnDeviceElementQuery): List<TreeNode> =
@@ -326,6 +336,14 @@ class HarmonyOSDriver(
         requireOpen()
         require(charactersToErase in 0..10000) { "eraseText requires a count between 0 and 10000" }
         repeat(charactersToErase) { pressKey(KeyCode.BACKSPACE) }
+    }
+
+    data class RecorderScreen(val png: ByteArray, val width: Int, val height: Int)
+
+    fun recorderScreen(timeout: Duration): RecorderScreen {
+        requireOpen()
+        val screen = capture(minOf(timeout, config.commandTimeout))
+        return RecorderScreen(screen.bytes, screen.image.width, screen.image.height)
     }
 
     override fun takeScreenshot(out: Sink, compressed: Boolean) {
