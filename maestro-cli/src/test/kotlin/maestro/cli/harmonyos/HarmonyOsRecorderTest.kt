@@ -12,6 +12,7 @@ import maestro.harmonyos.hdc.HdcClient
 import maestro.harmonyos.hdc.HdcCommandResult
 import maestro.harmonyos.hdc.HdcCommandRunner
 import maestro.harmonyos.hdc.HdcTimeoutException
+import maestro.harmonyos.layout.UitestLayoutParser
 import maestro.harmonyos.driver.HarmonyOSDevice
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
 import maestro.orchestra.Orchestra
@@ -196,6 +197,60 @@ class HarmonyOsRecorderTest {
         assertThat(device.commands).isEmpty()
     }
 
+    // Use UITest's raw attribute names so this exercises the same parser as the real device.
+    private fun webLayout(read: Int, bundle: String = "org.example.recorder", hostType: String = "Web",
+                          target: Map<String, String> = emptyMap(), overlay: Boolean = false): TreeNode {
+        fun element(type: String, fields: Map<String, String>, vararg children: Map<String, Any>): Map<String, Any> =
+            mapOf("attributes" to (mapOf("type" to type, "bounds" to "[1,5][79,110]") + fields), "children" to children.toList())
+        val handles = mapOf("accessibilityId" to read.toString(), "hashcode" to "42:$read")
+        val content = element("code", handles + mapOf("id" to "sample.code", "text" to "Ready", "enabled" to "true") + target)
+        val webRoot = element("rootWebArea", handles + mapOf("id" to "sample.web.document"), content)
+        val app = element("root", mapOf("bundleName" to bundle), element(hostType, emptyMap(), webRoot))
+        val windows = if (overlay) listOf(app, element("WindowScene", mapOf("bundleName" to "system.dialog"))) else listOf(app)
+        return UitestLayoutParser().parse(mapper.writeValueAsString(windows))
+    }
+
+    @Test
+    fun `reissued UITest web handles preserve app snapshot and selector binding`() = fixture { recorder, device, _ ->
+        device.queryTree = { webLayout(it) }
+        val snapshot = json(recorder.snapshot())
+        assertThat(device.reads).isEqualTo(3)
+        val selected = snapshot["nodes"].single { it["resourceId"].asText() == "sample.web.document" }
+        val response = json(recorder.action(nodeAction("assertVisible", snapshot, selected["nodeId"].asText())))
+        assertThat(response["yaml"].asText()).contains("sample.web.document")
+        assertThat(device.commands).isEmpty()
+    }
+
+    @Test
+    fun `changed web target or overlapping window rejects both selector and coordinate actions`() {
+        val changes = listOf<Pair<Map<String, String>, Boolean>>(
+            mapOf("text" to "Changed") to false, mapOf("bounds" to "[1,20][79,90]") to false,
+            mapOf("id" to "new.code") to false, mapOf("enabled" to "false") to false, emptyMap<String, String>() to true)
+        for ((changed, overlay) in changes) for (point in listOf(false, true)) fixture { recorder, device, _ ->
+            device.queryTree = { webLayout(it) }
+            val snapshot = json(recorder.snapshot())
+            val selected = snapshot["nodes"].single { it["resourceId"].asText() == "sample.code" }
+            device.queryTree = { webLayout(it, target = changed, overlay = overlay) }
+            val action = if (point) json(mapOf("type" to "tapOn", "snapshotId" to snapshot["snapshotId"].asText(),
+                "point" to mapOf("x" to 10, "y" to 20))) else nodeAction("tapOn", snapshot, selected["nodeId"].asText())
+            assertThat(assertThrows<RecorderError> { recorder.action(action) }.code).isEqualTo("STALE_SNAPSHOT")
+            assertThat(device.commands).isEmpty()
+        }
+    }
+
+    @Test
+    fun `other bundles and native trees retain their original handle checks`() {
+        for ((bundle, host) in listOf("system.dialog" to "Web", "org.example.recorder" to "Stack")) fixture { recorder, device, _ ->
+            device.queryTree = { webLayout(1, bundle, host) }
+            val snapshot = json(recorder.snapshot())
+            device.queryTree = { webLayout(2, bundle, host) }
+            val selected = snapshot["nodes"].single { it["resourceId"].asText() == "sample.code" }
+            assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", snapshot, selected["nodeId"].asText())) }.code)
+                .isEqualTo("STALE_SNAPSHOT")
+            assertThat(device.commands).isEmpty()
+        }
+    }
+
     @Test
     fun `continuous application changes exhaust the snapshot budget and discard the previous snapshot`() = fixture { recorder, device, _ ->
         val previous = json(recorder.snapshot())
@@ -308,6 +363,7 @@ class HarmonyOsRecorderTest {
         var title = "Ready"
         var duplicate = false
         var onRead: (String, Duration) -> Unit = { _, _ -> }
+        var queryTree: ((Int) -> TreeNode)? = null
         var reads = 0
         var image = png(80, 120)
         var statusBar = false
@@ -332,6 +388,7 @@ class HarmonyOsRecorderTest {
         override fun hierarchy(timeout: Duration): TreeNode {
             onRead("hierarchy", timeout)
             reads++
+            queryTree?.let { return it(reads) }
             if (changeStatusOnHierarchy) statusText = (++statusUpdates).toString()
             if (changeAppOnHierarchy) title = "Changed $reads"
             val input = TreeNode(mutableMapOf("bounds" to "[5,35][75,65]", "resource-id" to "field.[1]", "hintText" to "请输入姓名"), enabled = true)

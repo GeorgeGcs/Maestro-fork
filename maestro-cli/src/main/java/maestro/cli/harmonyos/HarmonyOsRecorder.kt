@@ -457,7 +457,10 @@ internal class HarmonyOsRecorder(
             val refreshed = checkFresh(snapshot)
             // Use the same Maestro filter as the generated YAML, including hint matching.
             val matches = matching(selector.first, selector.second, refreshed.aggregate())
-            if (matches.size != 1 || matches.single() != node) {
+            // checkFresh already compared the tree's structure and all selector and hit-test fields.
+            // Bind the single match to the same node path, including when a Web document reissued its handles.
+            val atPath = nodeId.split('.').drop(1).fold(refreshed) { parent, index -> parent.children[index.toInt()] }
+            if (matches.singleOrNull() !== atPath) {
                 throw RecorderError("STALE_SNAPSHOT", "The selected control changed. Refresh and select it again.")
             }
             "$type:\n  ${selector.first}: ${literal(selector.second)}" +
@@ -489,7 +492,7 @@ internal class HarmonyOsRecorder(
         val excludedBounds = mutableListOf<Bounds>()
         fun overlaps(a: Bounds, b: Bounds): Boolean =
             a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-        fun visit(node: TreeNode, id: String): TreeNode {
+        fun visit(node: TreeNode, id: String, parentBundle: String?, parentType: String?, parentIsWebDocument: Boolean): TreeNode {
             val bounds = node.toUiElementOrNull()?.bounds
             if (appBounds.isNotEmpty() && bounds != null && bounds.width > 0 && bounds.height > 0 &&
                 node.attributes["bundleName"] == "com.ohos.sceneboard" &&
@@ -500,9 +503,20 @@ internal class HarmonyOsRecorder(
                 excludedBounds += bounds
                 return node.copy(children = emptyList())
             }
-            return node.copy(children = node.children.mapIndexed { index, child -> visit(child, "$id.$index") })
+            val bundle = node.attributes["bundleName"]?.takeIf { it.isNotBlank() } ?: parentBundle
+            val type = node.attributes["class"]
+            val webDocument = bundle == config.appId && parentBundle == config.appId &&
+                (parentIsWebDocument || (parentType == "Web" && type == "rootWebArea"))
+            // UITest can reallocate these opaque references for every read of ArkWeb's accessibility
+            // document. Keep the original tree for matching and diagnostics, and every hit-test field here.
+            val attributes = if (webDocument && ("accessibilityId" in node.attributes || "hashcode" in node.attributes)) {
+                node.attributes.toMutableMap().apply { remove("accessibilityId"); remove("hashcode") }
+            } else node.attributes
+            return node.copy(attributes = attributes, children = node.children.mapIndexed { index, child ->
+                visit(child, "$id.$index", bundle, type, webDocument)
+            })
         }
-        return ScopedHierarchy(visit(root, "0"), excludedIds, excludedBounds)
+        return ScopedHierarchy(visit(root, "0", null, null, false), excludedIds, excludedBounds)
     }
 
     private fun selector(node: TreeNode, nodes: List<TreeNode>): Pair<String, String> {
