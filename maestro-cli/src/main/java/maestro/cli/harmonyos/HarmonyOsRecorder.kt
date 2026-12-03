@@ -2,39 +2,39 @@ package maestro.cli.harmonyos
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration
+import java.time.Instant
+import java.util.Base64
+import java.util.IdentityHashMap
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import maestro.Bounds
 import maestro.Filters
 import maestro.Maestro
 import maestro.TreeNode
 import maestro.UiElement.Companion.toUiElementOrNull
-import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.cli.session.HarmonyOsRecoverySupport
+import maestro.cli.session.HarmonyOsSessionSupport
+import maestro.drivers.HarmonyOSDriver
+import maestro.filterOutOfBounds
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
 import maestro.harmonyos.hdc.HdcClient
-import maestro.orchestra.Orchestra
 import maestro.orchestra.MaestroCommand
+import maestro.orchestra.Orchestra
 import maestro.orchestra.debug.CommandOutcome
 import maestro.orchestra.debug.OrchestraListener
 import maestro.orchestra.yaml.YamlCommandReader
 import maestro.utils.FileAccessScope
-import okio.Buffer
-import java.io.ByteArrayInputStream
-import java.nio.file.Files
-import java.nio.file.Path
-import java.time.Instant
-import java.util.Base64
-import java.util.UUID
-import java.util.IdentityHashMap
-import java.util.regex.Pattern
-import javax.imageio.ImageIO
+
+// Emitted only between native commands, once the driver has returned all completion receipts.
+internal class RecorderSnapshotBoundary(code: String, message: String) : RecorderError(code, message)
 
 internal class HarmonyOsRecorderBackend(private val hdc: HdcClient = HdcClient()) : RecorderBackend {
     override fun devices(): List<String> = hdc.listDevices()
@@ -79,6 +79,7 @@ internal class HarmonyOsRecorder(
     private val snapshotTimeoutMs: Long = 20_000,
     private val snapshotPollMs: Long = 100,
     private val agentLookupTimeoutMs: Long = 5000,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : AgentRecorderConnection {
     init {
         require(snapshotTimeoutMs > 0 && snapshotPollMs > 0) { "Snapshot timing must be positive" }
@@ -89,30 +90,90 @@ internal class HarmonyOsRecorder(
     private data class ScopedHierarchy(val comparison: TreeNode, val excludedIds: Set<String>, val excludedBounds: List<Bounds>)
     private var current: Snapshot? = null
 
-    override fun snapshot(): Any = runBlocking {
+    private val driver = maestro.driver as HarmonyOSDriver
+
+    // An HDC call owns its timeout and completion journal. Check the snapshot deadline at
+    // command boundaries instead of interrupting the thread that is committing its receipt.
+    private inner class CaptureBudget(private val stopRequested: () -> Boolean) {
+        private val started = nanoTime()
+        private val durations = linkedMapOf<String, Long>()
+        var stage = "start"
+        var reads = 0
+        var changes = 0
+
+        fun remaining(): Duration {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("Recorder snapshot interrupted during $stage")
+            if (stopRequested()) throw RecorderSnapshotBoundary("CANCELLED", "Snapshot stopped during $stage.")
+            val left = Duration.ofMillis(snapshotTimeoutMs).minusNanos(nanoTime() - started)
+            if (left.isNegative || left.isZero) throw RecorderSnapshotBoundary("UNSTABLE_PAGE",
+                "Snapshot exceeded the ${snapshotTimeoutMs} ms budget during $stage ($reads hierarchy reads, $changes changes). Refresh the page.")
+            return left
+        }
+
+        fun <T> measure(name: String, read: (Duration) -> T): T {
+            stage = name
+            val left = remaining()
+            val begin = nanoTime()
+            try {
+                val result = read(left)
+                remaining()
+                return result
+            } finally {
+                durations[name] = (durations[name] ?: 0L) + (nanoTime() - begin)
+            }
+        }
+
+        fun describe() = "stage=$stage reads=$reads changes=$changes elapsedMs=${(nanoTime() - started) / 1_000_000} " +
+            durations.entries.joinToString(" ") { (phase, nanos) -> "${phase}Ms=${nanos / 1_000_000}" }
+    }
+
+    override fun snapshot(stopRequested: () -> Boolean): Any {
         current = null
+        val budget = CaptureBudget(stopRequested)
         try {
-            withTimeout(snapshotTimeoutMs) { captureSnapshot() }
-        } catch (error: TimeoutCancellationException) {
-            current = null
-            throw RecorderError("UNSTABLE_PAGE", "The page did not settle and capture within the ${snapshotTimeoutMs} ms budget. Refresh after it stops changing.")
-                .also { it.initCause(error) }
+            return captureSnapshot(budget)
+        } catch (error: Exception) {
+            System.err.println("MAESTRO_RECORDER_SNAPSHOT_FAILED ${budget.describe()} cause=${error.javaClass.simpleName}")
+            throw error
         }
     }
 
-    private suspend fun captureSnapshot(): Any {
-        val (before, scoped) = stableHierarchy()
-        val buffer = Buffer()
-        maestro.takeScreenshot(buffer, compressed = false)
-        val bytes = buffer.readByteArray()
-        val image = ImageIO.read(ByteArrayInputStream(bytes))
-            ?: throw RecorderError("INVALID_SCREENSHOT", "The device did not return a readable image.")
-        val after = maestro.viewHierarchy().root
-        if (scoped.comparison != scope(after).comparison) throw RecorderError("UNSTABLE_PAGE", "The page changed while capturing. Refresh before selecting a control.")
-        val deviceInfo = maestro.cachedDeviceInfo
-        if (image.width != deviceInfo.widthPixels || image.height != deviceInfo.heightPixels) {
+    private fun captureSnapshot(budget: CaptureBudget): Any {
+        val (width, height) = driver.recorderDisplaySize
+        fun hierarchy(phase: String): TreeNode = budget.measure(phase) { timeout ->
+            budget.reads++
+            val root = driver.contentDescriptor(timeout)
+            // Match ViewHierarchy.from's clipping, using one session coordinate space for all three samples.
+            root.filterOutOfBounds(width, height) ?: root
+        }
+        var before = hierarchy("initialHierarchy")
+        var scoped = scope(before)
+        while (true) {
+            budget.measure("settleWait") { left ->
+                val sleep = minOf(Duration.ofMillis(snapshotPollMs), left)
+                try {
+                    TimeUnit.NANOSECONDS.sleep(sleep.toNanos())
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw error
+                }
+            }
+            before = hierarchy("settleHierarchy")
+            val next = scope(before)
+            if (next.comparison == scoped.comparison) {
+                scoped = next
+                break
+            }
+            budget.changes++
+            scoped = next
+        }
+        val screen = budget.measure("screenshot", driver::recorderScreen)
+        val after = hierarchy("verifyHierarchy")
+        if (scoped.comparison != scope(after).comparison) throw RecorderSnapshotBoundary("UNSTABLE_PAGE", "The page changed while capturing. Refresh before selecting a control.")
+        if (screen.width != width || screen.height != height) {
             throw RecorderError("ORIENTATION_CHANGED", "The screen dimensions changed. Disconnect and reconnect before recording more actions.")
         }
+        budget.stage = "encode"
         val nodes = linkedMapOf<String, TreeNode>()
         val output = mutableListOf<Map<String, Any?>>()
         fun visit(node: TreeNode, id: String, parentId: String?) {
@@ -135,25 +196,14 @@ internal class HarmonyOsRecorder(
         }
         visit(before, "0", null)
         val id = UUID.randomUUID().toString()
-        val screenshot = Base64.getEncoder().encodeToString(bytes)
-        currentCoroutineContext().ensureActive()
-        current = Snapshot(id, before, scoped.comparison, image.width, image.height, nodes, scoped.excludedBounds)
+        val screenshot = Base64.getEncoder().encodeToString(screen.png)
+        budget.remaining()
+        current = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds)
         return mapOf(
-            "snapshotId" to id, "width" to image.width, "height" to image.height,
+            "snapshotId" to id, "width" to screen.width, "height" to screen.height,
             "screenshot" to mapOf("mimeType" to "image/png", "base64" to screenshot),
             "nodes" to output,
         )
-    }
-
-    private suspend fun stableHierarchy(): Pair<TreeNode, ScopedHierarchy> {
-        var previous: TreeNode? = null
-        while (true) {
-            val root = maestro.viewHierarchy().root
-            val scoped = scope(root)
-            if (previous == scoped.comparison) return root to scoped
-            previous = scoped.comparison
-            delay(snapshotPollMs)
-        }
     }
 
     override fun action(parameters: JsonNode): Any = runBlocking {

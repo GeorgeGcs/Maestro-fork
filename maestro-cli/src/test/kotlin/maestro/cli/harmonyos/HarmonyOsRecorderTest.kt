@@ -7,6 +7,11 @@ import kotlinx.coroutines.runBlocking
 import maestro.Maestro
 import maestro.TreeNode
 import maestro.drivers.HarmonyOSDriver
+import maestro.harmonyos.hdc.HarmonyOSRecoveryJournal
+import maestro.harmonyos.hdc.HdcClient
+import maestro.harmonyos.hdc.HdcCommandResult
+import maestro.harmonyos.hdc.HdcCommandRunner
+import maestro.harmonyos.hdc.HdcTimeoutException
 import maestro.harmonyos.driver.HarmonyOSDevice
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
 import maestro.orchestra.Orchestra
@@ -20,6 +25,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 
 class HarmonyOsRecorderTest {
@@ -204,23 +210,104 @@ class HarmonyOsRecorderTest {
         assertThat(device.commands).isEmpty()
     }
 
+    @Test
+    fun `completed reads share a deadline and leave the next refresh usable on each timeout boundary`() {
+        val clock = AtomicLong()
+        fixture(clock::get) { recorder, device, _ ->
+            val phases = listOf("initialHierarchy", "settleHierarchy", "screenshot", "verifyHierarchy")
+            for ((cutoff, phase) in phases.withIndex()) {
+                val previous = json(recorder.snapshot())
+                val deadlines = mutableListOf<Long>()
+                val calls = mutableListOf<String>()
+                device.onRead = { kind, timeout ->
+                    calls += kind
+                    deadlines += timeout.toMillis()
+                    clock.addAndGet(Duration.ofMillis(if (calls.size == cutoff + 1) 501L else 50L).toNanos())
+                    assertThat(Thread.currentThread().isInterrupted).isFalse()
+                }
+                val failure = assertThrows<RecorderSnapshotBoundary> { recorder.snapshot() }
+                assertThat(failure.code).isEqualTo("UNSTABLE_PAGE")
+                assertThat(failure.message).contains(phase)
+                assertThat(calls).containsExactlyElementsIn(listOf("hierarchy", "hierarchy", "screenshot", "hierarchy").take(cutoff + 1)).inOrder()
+                assertThat(deadlines).containsExactlyElementsIn((0..cutoff).map { 500L - 50L * it }).inOrder()
+                assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", previous, "0.1")) }.code).isEqualTo("STALE_SNAPSHOT")
+                device.onRead = { _, _ -> }
+            }
+            assertThat(json(recorder.snapshot())["nodes"].size()).isAtLeast(1)
+        }
+    }
+
+    @Test
+    fun `expiry while a tracked query returns still persists receipts and allows a fresh capture`() {
+        val clock = AtomicLong()
+        val path = directory.resolve("recovery.json")
+        val target = "fixture-device"
+        HarmonyOSRecoveryJournal.create(path, target, java.util.UUID.randomUUID().toString()).use { journal ->
+            var first = true
+            val hdc = HdcClient("fixture-hdc", HdcCommandRunner { args, _ ->
+                val ack = Regex("MAESTRO_RECOVERY_[a-f0-9]{32}=").find(args.last())!!.value
+                // The runner returns after the recorder's budget. HdcClient must still commit both receipts.
+                if (first) { clock.addAndGet(Duration.ofMillis(501).toNanos()); first = false }
+                HdcCommandResult(0, "\n${ack}0\n", "")
+            }).withRecoveryJournal(journal)
+            fixture(clock::get) { recorder, device, _ ->
+                device.onRead = { _, timeout -> hdc.shell(target, listOf("uitest", "dumpLayout"), timeout) }
+                assertThat(assertThrows<RecorderSnapshotBoundary> { recorder.snapshot() }.code).isEqualTo("UNSTABLE_PAGE")
+                recorder.snapshot()
+                val saved = mapper.readTree(path.toFile())
+                assertThat(saved["operations"].size()).isEqualTo(5)
+                assertThat(saved["operations"].all { it["completed"].asBoolean() }).isTrue()
+                assertThat(saved["hostCalls"].size()).isEqualTo(5)
+                assertThat(saved["hostCalls"].all { it["returned"].asBoolean() && it["stopped"].asBoolean() }).isTrue()
+            }
+        }
+    }
+
+    @Test
+    fun `cooperative stop waits for the current read then performs no further device work`() = fixture { recorder, device, _ ->
+        val calls = mutableListOf<String>()
+        var stop = false
+        device.onRead = { kind, _ ->
+            calls += kind
+            stop = true
+            assertThat(Thread.currentThread().isInterrupted).isFalse()
+        }
+        val stopped = assertThrows<RecorderSnapshotBoundary> { recorder.snapshot { stop } }
+        assertThat(stopped.code).isEqualTo("CANCELLED")
+        assertThat(calls).containsExactly("hierarchy")
+        device.onRead = { _, _ -> }
+        recorder.snapshot()
+    }
+
+    @Test
+    fun `native command timeout without completion prevents any further device read`() = fixture { recorder, device, _ ->
+        val calls = mutableListOf<String>()
+        val uncertain = HdcTimeoutException(Duration.ofMillis(25))
+        device.onRead = { kind, _ -> calls += kind; throw uncertain }
+        repeat(2) {
+            assertThat(assertThrows<HdcTimeoutException> { recorder.snapshot() }).isSameInstanceAs(uncertain)
+        }
+        assertThat(calls).containsExactly("hierarchy")
+    }
+
     private fun nodeAction(type: String, snapshot: JsonNode, nodeId: String) = json(mapOf(
         "type" to type, "snapshotId" to snapshot["snapshotId"].asText(), "nodeId" to nodeId))
     private fun json(value: Any): JsonNode = mapper.valueToTree(value)
 
-    private fun fixture(block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
+    private fun fixture(nanoTime: () -> Long = System::nanoTime, block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
         val device = Device()
         val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "EntryAbility",
             commandTimeout = Duration.ofSeconds(2), settleTimeout = Duration.ofMillis(100), pollInterval = Duration.ofMillis(1)))
         driver.open()
         Maestro(driver).use { maestro -> block(HarmonyOsRecorder(maestro,
             RecorderConfig("fixture-device", "org.example.recorder", "EntryAbility", null, directory),
-            snapshotTimeoutMs = 500, snapshotPollMs = 1), device, maestro) }
+            snapshotTimeoutMs = 500, snapshotPollMs = 1, nanoTime = nanoTime), device, maestro) }
     }
 
     private class Device : HarmonyOSDevice {
         var title = "Ready"
         var duplicate = false
+        var onRead: (String, Duration) -> Unit = { _, _ -> }
         var reads = 0
         var image = png(80, 120)
         var statusBar = false
@@ -238,10 +325,12 @@ class HarmonyOsRecorderTest {
         override fun connect() = Unit
         override fun isAvailable() = true
         override fun screenshot(timeout: Duration): ByteArray {
+            onRead("screenshot", timeout)
             if (changeStatusOnScreenshot) statusText = (++statusUpdates).toString()
             return image
         }
         override fun hierarchy(timeout: Duration): TreeNode {
+            onRead("hierarchy", timeout)
             reads++
             if (changeStatusOnHierarchy) statusText = (++statusUpdates).toString()
             if (changeAppOnHierarchy) title = "Changed $reads"

@@ -72,6 +72,7 @@ internal object HarmonyOsAgentProtocol {
             is HarmonyOSCommandException -> AgentError("transport", "DEVICE_COMMAND_FAILED", message)
             is HdcException -> AgentError("transport", "HDC_ERROR", message)
             is RecorderError -> when (cause.code) {
+                "CANCELLED" -> AgentError("cancelled", cause.code, message)
                 "INVALID_REQUEST", "REQUEST_TOO_LARGE", "RESPONSE_TOO_LARGE", "INVALID_PARAMS", "NOT_FOUND", "STALE_ATTEMPT" ->
                     AgentError("invalid_input", cause.code, message)
                 "UNKNOWN_METHOD" -> AgentError("unsupported", cause.code, message)

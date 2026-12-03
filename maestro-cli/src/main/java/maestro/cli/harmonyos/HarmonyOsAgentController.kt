@@ -335,7 +335,7 @@ internal class HarmonyOsAgentController(
                 if (managed.releaseRequested) fail("cancelled", "CANCELLED", "The session is being released.")
             }
             captureStarted = true
-            val raw = connection.snapshot()
+            val raw = connection.snapshot { synchronized(guard) { managed.releaseRequested } }
             val snapshot = mapper.convertValue(raw, object : TypeReference<Map<String, Any?>>() {}) + ("sessionId" to managed.id)
             // Reply after workLoop has restored idle, so a response-triggered action cannot race it.
             val completed: () -> Unit = {
@@ -346,7 +346,8 @@ internal class HarmonyOsAgentController(
         } catch (error: Exception) {
             val interrupted = error is InterruptedException || Thread.currentThread().isInterrupted
             Thread.interrupted()
-            val outcomeUnconfirmed = captureStarted && HarmonyOsAgentProtocol.error(error).kind in setOf("timeout", "transport", "cancelled")
+            val outcomeUnconfirmed = captureStarted && error !is RecorderSnapshotBoundary &&
+                HarmonyOsAgentProtocol.error(error).kind in setOf("timeout", "transport", "cancelled")
             if (interrupted || outcomeUnconfirmed || error.suppressed.isNotEmpty()) {
                 markUncertainResources(managed, structuredCleanupErrors(error))
                     ?.takeIf { it !== error }?.let(error::addSuppressed)
@@ -446,7 +447,9 @@ internal class HarmonyOsAgentController(
             requestAttemptCancel(it)
             it.isCancellationRequested && !it.isTerminal
         } == true
-        if (!managed.opened || managed.operation is Job.Snapshot || (managed.operation is Job.Action && cancelledActive)) {
+        // Snapshots observe release between bounded native calls. Interrupting an active journal write
+        // could lose its completion proof after the device command has already finished.
+        if (!managed.opened || (managed.operation is Job.Action && cancelledActive)) {
             managed.worker.interrupt()
         }
         managed.queue.offer(Job.Stop)

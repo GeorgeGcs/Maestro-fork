@@ -24,7 +24,7 @@ internal object HarmonyOsBridgeStdout {
     }
 }
 
-internal class RecorderError(val code: String, message: String) : RuntimeException(message)
+internal open class RecorderError(val code: String, message: String) : RuntimeException(message)
 
 internal data class RecorderConfig(
     val deviceId: String,
@@ -36,7 +36,7 @@ internal data class RecorderConfig(
 )
 
 internal interface RecorderConnection {
-    fun snapshot(): Any
+    fun snapshot(stopRequested: () -> Boolean = { false }): Any
     fun action(parameters: JsonNode): Any
 }
 

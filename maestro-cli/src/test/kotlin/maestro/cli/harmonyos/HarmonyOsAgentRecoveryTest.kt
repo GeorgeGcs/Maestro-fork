@@ -157,7 +157,7 @@ class HarmonyOsAgentRecoveryTest {
         override fun withSession(config: RecorderConfig, block: (RecorderConnection) -> Unit) {
             assertThat(config.sessionId).isNotNull()
             block(object : AgentRecorderConnection {
-                override fun snapshot(): Any = throw snapshotError ?: IllegalStateException("Not used")
+                override fun snapshot(stopRequested: () -> Boolean): Any = throw snapshotError ?: IllegalStateException("Not used")
                 override fun action(parameters: JsonNode): Any = error("Not used")
                 override fun executeAgentAction(parameters: JsonNode, attempt: AgentAttempt) {
                     attempt.startStep("flow.yaml", 0, "back", true)

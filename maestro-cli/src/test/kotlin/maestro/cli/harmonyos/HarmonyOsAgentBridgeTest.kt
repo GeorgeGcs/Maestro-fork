@@ -133,7 +133,7 @@ class HarmonyOsAgentBridgeTest {
             connects.incrementAndGet()
             try {
                 block(object : AgentRecorderConnection {
-                    override fun snapshot(): Any = mapOf("snapshotId" to "fixture")
+                    override fun snapshot(stopRequested: () -> Boolean): Any = mapOf("snapshotId" to "fixture")
                     override fun action(parameters: JsonNode): Any = mapOf("yaml" to "- back")
                     override fun executeAgentAction(parameters: JsonNode, attempt: AgentAttempt) {
                         actions.incrementAndGet()
