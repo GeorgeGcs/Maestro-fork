@@ -310,6 +310,78 @@ class HarmonyOSDriverTest {
     }
 
     @Test
+    fun `a healthy focus check uses two ordinary samples and one start`() {
+        val device = Device()
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "TestAbility", pollInterval = Duration.ofMillis(1)))
+        driver.open()
+        driver.launchApp("org.example.demo", emptyMap())
+        assertThat(device.commands).hasSize(1)
+        assertThat(device.focusBudgets).containsExactly(Duration.ofSeconds(2), Duration.ofSeconds(2))
+    }
+
+    @Test
+    fun `a slow focus query gets a wider budget without replaying an acknowledged launch`() {
+        val device = Device()
+        device.focused = {
+            val budget = device.focusBudgets.last()
+            if (budget <= Duration.ofSeconds(2)) throw HdcTimeoutException(budget)
+            true
+        }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "TestAbility", pollInterval = Duration.ofMillis(1)))
+        driver.open()
+        driver.launchApp("org.example.demo", emptyMap())
+        assertThat(device.commands).hasSize(1)
+        assertThat(device.focusSamples).isEqualTo(3)
+        assertThat(device.focusBudgets.first()).isEqualTo(Duration.ofSeconds(2))
+        assertThat(device.focusBudgets.drop(1).all { it > Duration.ofSeconds(6) && it <= Duration.ofSeconds(12) }).isTrue()
+    }
+
+    @Test
+    fun `unobserved foreground never replays a launch or proves success`() {
+        val device = Device()
+        device.focused = { throw HdcTimeoutException(device.focusBudgets.last()) }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+            abilityName = "TestAbility", commandTimeout = Duration.ofMillis(80), pollInterval = Duration.ofMillis(2),
+        ))
+        driver.open()
+        val error = assertThrows(HarmonyOSCommandException::class.java) { driver.launchApp("org.example.demo", emptyMap()) }
+        assertThat(error).hasMessageThat().contains("Could not verify stable window focus")
+        assertThat(error).hasMessageThat().contains("observed=0, timeouts=")
+        assertThat(error).hasMessageThat().contains("reactivated=false, elapsedMs=")
+        assertThat(device.focusSamples).isAtLeast(1)
+        assertThat(device.commands).hasSize(1)
+    }
+
+    @Test
+    fun `a failed probe breaks consecutive focus matches`() {
+        val device = Device()
+        device.focused = {
+            when (device.focusSamples) {
+                1, 3 -> true
+                else -> throw HdcException("focus unavailable")
+            }
+        }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+            abilityName = "TestAbility", commandTimeout = Duration.ofMillis(80), pollInterval = Duration.ofMillis(1),
+        ))
+        driver.open()
+        val error = assertThrows(HarmonyOSCommandException::class.java) { driver.launchApp("org.example.demo", emptyMap()) }
+        assertThat(error).hasMessageThat().contains("Could not verify stable window focus")
+        assertThat(device.commands).hasSize(1)
+    }
+
+    @Test
+    fun `ambiguous window ownership fails before a second activation`() {
+        val device = Device()
+        device.focused = { throw HarmonyOSWindowFormatException("ambiguous focused owner") }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "TestAbility"))
+        driver.open()
+        assertThrows(HarmonyOSWindowFormatException::class.java) { driver.launchApp("org.example.demo", emptyMap()) }
+        assertThat(device.commands).hasSize(1)
+        assertThat(device.focusSamples).isEqualTo(1)
+    }
+
+    @Test
     fun `failed foreground confirmation does not replay arguments`() {
         val device = Device()
         device.focused = { false }
@@ -845,6 +917,7 @@ class HarmonyOSDriverTest {
         var beforeScreenshot: () -> Unit = {}
         var focused: () -> Boolean = { true }
         var focusSamples = 0
+        val focusBudgets = mutableListOf<Duration>()
         var keyboard: () -> Boolean = { false }
         var cssHit: (String, String, Point) -> Unit = { _, _, _ -> error("Unexpected CSS hit test") }
         override fun awaitCssTapHit(selector: String, nodeId: String, point: Point, timeout: Duration) =
@@ -852,6 +925,7 @@ class HarmonyOSDriverTest {
         override fun keyboardVisible(timeout: Duration): Boolean = keyboard()
         override fun hasAppFocus(appId: String, timeout: Duration): Boolean {
             focusSamples++
+            focusBudgets += timeout
             return focused()
         }
         override fun connect() { connections++ }

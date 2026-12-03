@@ -171,38 +171,72 @@ class HarmonyOSDriver(
             }
         }
         aa(arguments, "start ability successfully.")
-        val launchWait = minOf(config.commandTimeout, Duration.ofSeconds(12))
-        val firstWait = if (launchArguments.isEmpty()) launchWait.dividedBy(2) else launchWait
-        if (awaitAppFocus(appId, firstWait)) { activeAppId = appId; return }
-        if (launchArguments.isEmpty()) {
-            // Activation can be acknowledged before the window manager finishes switching.
-            aa(arguments, "start ability successfully.")
-            if (awaitAppFocus(appId, launchWait.minus(firstWait))) { activeAppId = appId; return }
-        }
-        throw HarmonyOSCommandException("Application $appId did not acquire window focus after aa start.", "", "")
+        awaitAppFocus(appId, if (launchArguments.isEmpty()) arguments else null)
+        activeAppId = appId
     }
 
-    private fun awaitAppFocus(appId: String, timeout: Duration): Boolean {
-        val deadline = System.nanoTime() + timeout.toNanos()
-        var previousSampleFocused = false
-        while (System.nanoTime() < deadline) {
-            val remaining = Duration.ofNanos(deadline - System.nanoTime())
-            if (remaining <= Duration.ZERO) return false
-            val focused = query {
-                try {
-                    device.hasAppFocus(appId, minOf(Duration.ofSeconds(2), remaining))
-                } catch (error: maestro.harmonyos.driver.HarmonyOSWindowFormatException) {
-                    throw error
-                } catch (_: HdcException) {
-                    checkInterrupted()
-                    false
+    private fun awaitAppFocus(appId: String, reactivation: List<String>?) {
+        val started = System.nanoTime()
+        val wait = minOf(config.commandTimeout, Duration.ofSeconds(12)).toNanos()
+        val deadline = started + wait
+        var lastFocused: Boolean? = null
+        var timeouts = 0
+        var readErrors = 0
+        var observed = 0
+        var reactivated = false
+
+        fun pollUntil(until: Long): Boolean {
+            while (true) {
+                val probeDeadline = if (timeouts == 0) until else deadline
+                val remaining = Duration.ofNanos(probeDeadline - System.nanoTime())
+                if (remaining <= Duration.ZERO) return false
+                // Both the window table and its PID lookup share the probe budget. A slow but
+                // healthy HDC connection may need more than the normal two seconds for that pair.
+                val budget = if (timeouts == 0) minOf(Duration.ofSeconds(2), remaining) else remaining
+                val focused = query {
+                    try {
+                        device.hasAppFocus(appId, budget)
+                    } catch (error: maestro.harmonyos.driver.HarmonyOSWindowFormatException) {
+                        throw error
+                    } catch (_: HdcTimeoutException) {
+                        checkInterrupted()
+                        timeouts++
+                        null
+                    } catch (_: HdcException) {
+                        checkInterrupted()
+                        readErrors++
+                        null
+                    }
                 }
+                if (focused != null) observed++
+                if (focused == true && lastFocused == true) return true
+                lastFocused = focused
+                if (!pause(probeDeadline)) return false
             }
-            if (focused && previousSampleFocused) return true
-            previousSampleFocused = focused
-            if (!pause(deadline)) return false
         }
-        return false
+
+        if (reactivation != null) {
+            if (pollUntil(started + wait / 2)) return
+            // Only a completed negative observation justifies another activation. A failed
+            // read says nothing about the window owner; keep observing the original launch.
+            val remaining = Duration.ofNanos(deadline - System.nanoTime())
+            if (lastFocused == false && remaining > Duration.ZERO) {
+                aa(reactivation, "start ability successfully.", remaining)
+                lastFocused = null
+                reactivated = true
+            }
+        }
+        if (pollUntil(deadline)) return
+        val reason = if (lastFocused == false) {
+            "Application $appId did not acquire window focus after aa start."
+        } else {
+            "Could not verify stable window focus for $appId after aa start."
+        }
+        val elapsedMs = Duration.ofNanos(System.nanoTime() - started).toMillis()
+        throw HarmonyOSCommandException(
+            "$reason Focus check: observed=$observed, timeouts=$timeouts, readErrors=$readErrors, " +
+                "reactivated=$reactivated, elapsedMs=$elapsedMs.", "", "",
+        )
     }
 
     override fun stopApp(appId: String) {
@@ -611,9 +645,9 @@ class HarmonyOSDriver(
         query { device.execute(listOf("uitest", "uiInput") + arguments, config.commandTimeout) }
     }
 
-    private fun aa(arguments: List<String>, expectedSuccess: String) {
+    private fun aa(arguments: List<String>, expectedSuccess: String, timeout: Duration = config.commandTimeout) {
         lastHierarchy = null
-        val output = query { device.execute(arguments, config.commandTimeout) }
+        val output = query { device.execute(arguments, timeout) }
         if (output.lineSequence().none { it.trim() == expectedSuccess }) {
             throw HarmonyOSCommandException("aa did not confirm success", output, "")
         }
