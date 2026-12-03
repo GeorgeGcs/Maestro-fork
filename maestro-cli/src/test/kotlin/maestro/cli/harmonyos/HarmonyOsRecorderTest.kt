@@ -213,8 +213,9 @@ class HarmonyOsRecorderTest {
     @Test
     fun `reissued UITest web handles preserve app snapshot and selector binding`() = fixture { recorder, device, _ ->
         device.queryTree = { webLayout(it) }
+        val before = device.reads
         val snapshot = json(recorder.snapshot())
-        assertThat(device.reads).isEqualTo(3)
+        assertThat(device.reads - before).isEqualTo(3)
         val selected = snapshot["nodes"].single { it["resourceId"].asText() == "sample.web.document" }
         val response = json(recorder.action(nodeAction("assertVisible", snapshot, selected["nodeId"].asText())))
         assertThat(response["yaml"].asText()).contains("sample.web.document")
