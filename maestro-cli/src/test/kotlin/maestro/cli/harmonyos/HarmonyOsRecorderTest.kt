@@ -67,7 +67,7 @@ class HarmonyOsRecorderTest {
 
     @Test
     fun `ambiguous node needs explicit coordinate selection`() = fixture { recorder, device, _ ->
-        device.duplicate = true
+        device.duplicateId = "field.[1]"
         val snapshot = json(recorder.snapshot())
         assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", snapshot, "0.1")) }.code)
             .isEqualTo("AMBIGUOUS_SELECTOR")
@@ -76,6 +76,17 @@ class HarmonyOsRecorderTest {
             "point" to mapOf("x" to 20, "y" to 50)))))
         assertThat(response["yaml"].asText()).contains("point: \"20,50\"")
         assertThat(device.commands.count { it.take(3) == listOf("uitest", "uiInput", "click") }).isEqualTo(1)
+    }
+
+    @Test
+    fun `case variants are ambiguous under the Flow selector rules`() = fixture { recorder, device, _ ->
+        device.duplicateId = "FIELD.[1]"
+        val snapshot = json(recorder.snapshot())
+        for (action in listOf("tapOn", "assertVisible")) {
+            assertThat(assertThrows<RecorderError> { recorder.action(nodeAction(action, snapshot, "0.1")) }.code)
+                .isEqualTo("AMBIGUOUS_SELECTOR")
+        }
+        assertThat(device.commands).isEmpty()
     }
 
     @Test
@@ -362,7 +373,7 @@ class HarmonyOsRecorderTest {
 
     private class Device : HarmonyOSDevice {
         var title = "Ready"
-        var duplicate = false
+        var duplicateId: String? = null
         var onRead: (String, Duration) -> Unit = { _, _ -> }
         var queryTree: ((Int) -> TreeNode)? = null
         var reads = 0
@@ -394,7 +405,12 @@ class HarmonyOsRecorderTest {
             if (changeAppOnHierarchy) title = "Changed $reads"
             val input = TreeNode(mutableMapOf("bounds" to "[5,35][75,65]", "resource-id" to "field.[1]", "hintText" to "请输入姓名"), enabled = true)
             val children = mutableListOf(TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "text" to title)), input)
-            if (duplicate) children += input.copy(attributes = input.attributes.toMutableMap().apply { put("bounds", "[5,70][75,100]") })
+            duplicateId?.let { id ->
+                children += input.copy(attributes = input.attributes.toMutableMap().apply {
+                    put("bounds", "[5,70][75,100]")
+                    put("resource-id", id)
+                })
+            }
             if (!statusBar) return TreeNode(mutableMapOf("bounds" to "[0,0][80,120]"), children)
             val app = TreeNode(mutableMapOf("bounds" to "[0,5][80,120]", "bundleName" to "org.example.recorder"), children)
             val bar = TreeNode(mutableMapOf("bounds" to statusBounds, "bundleName" to "com.ohos.sceneboard", "class" to "WindowScene"),

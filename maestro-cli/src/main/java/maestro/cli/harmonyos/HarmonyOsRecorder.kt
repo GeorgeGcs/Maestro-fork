@@ -530,8 +530,10 @@ internal class HarmonyOsRecorder(
         throw RecorderError("AMBIGUOUS_SELECTOR", "No unique ID or text identifies this control. Select another node or explicitly choose a coordinate tap.")
     }
 
-    private fun matching(field: String, pattern: String, nodes: List<TreeNode>): List<TreeNode> =
-        (if (field == "id") Filters.idMatches(Regex(pattern)) else Filters.textMatches(Regex(pattern)))(nodes)
+    private fun matching(field: String, pattern: String, nodes: List<TreeNode>): List<TreeNode> {
+        val matcher = Regex(pattern, Orchestra.REGEX_OPTIONS)
+        return (if (field == "id") Filters.idMatches(matcher) else Filters.textMatches(matcher))(nodes)
+    }
 
     private fun fixed(command: String): suspend () -> String = { command }
 
