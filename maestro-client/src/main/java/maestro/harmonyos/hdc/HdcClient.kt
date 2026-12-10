@@ -43,8 +43,10 @@ class HdcClient(
 
     internal fun forgetTemporaryFile(path: String) { recoveryJournal?.forgetTemporaryFile(path) }
 
-    fun listDevices(): List<String> {
-        val result = execute(listOf("list", "targets"), commandTimeout, category = HdcCommandCategory.LIST_TARGETS)
+    @JvmOverloads
+    fun listDevices(timeout: Duration = commandTimeout): List<String> {
+        require(!timeout.isZero && !timeout.isNegative) { "Timeout must be positive" }
+        val result = execute(listOf("list", "targets"), minOf(timeout, commandTimeout), category = HdcCommandCategory.LIST_TARGETS)
         if (result.stderr.isNotBlank()) {
             throw HdcException("HDC device listing returned diagnostics: ${result.stderr.trim().take(2048)}")
         }

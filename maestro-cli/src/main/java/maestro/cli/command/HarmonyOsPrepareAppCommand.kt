@@ -8,6 +8,7 @@ import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.drivers.HarmonyOSDriver
 import maestro.harmonyos.driver.HarmonyOSHap
 import maestro.harmonyos.hdc.HdcClient
+import org.slf4j.LoggerFactory
 import picocli.CommandLine
 import java.nio.file.Files
 import java.nio.file.Path
@@ -38,6 +39,7 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
             HarmonyOsSessionSupport.validateOptions(host = parent?.host, port = parent?.port, driverHostPort = parent?.driverHostPort)
             val staging = Files.createTempDirectory("maestro-harmonyos-hap-")
             val stagedFile = staging.resolve("application.hap")
+            var stagingOperationError: Throwable? = null
             try {
                 val hap = HarmonyOSHap.stage(file, stagedFile, bundle, sha256)
                 receipt.putAll(mapOf("bundleId" to hap.bundleId, "versionCode" to hap.versionCode, "sha256" to hap.sha256))
@@ -61,9 +63,18 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
                     throw it
                 }
                 code = "HAP_STAGING_CLEANUP_FAILED"
+            } catch (error: Throwable) {
+                stagingOperationError = error
+                throw error
             } finally {
-                Files.deleteIfExists(stagedFile)
-                Files.deleteIfExists(staging)
+                try {
+                    Files.deleteIfExists(stagedFile)
+                    Files.deleteIfExists(staging)
+                } catch (error: Exception) {
+                    val original = stagingOperationError ?: throw error
+                    original.addSuppressed(error)
+                    logger.warn("Could not clean up the staged HAP after the preparation failed.", error)
+                }
             }
             receipt["status"] = "installed"
         } catch (error: Exception) {
@@ -79,5 +90,9 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
         output.write('\n'.code)
         output.flush()
         return if (receipt["status"] == "installed") 0 else 1
+    }
+
+    private companion object {
+        val logger = LoggerFactory.getLogger(HarmonyOsPrepareAppCommand::class.java)
     }
 }

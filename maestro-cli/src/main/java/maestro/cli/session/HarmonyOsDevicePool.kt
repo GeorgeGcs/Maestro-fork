@@ -45,6 +45,8 @@ internal object HarmonyOsDevicePool {
 
     data class CiAttempt(val runId: String, val attemptId: String)
 
+    fun validDeviceId(id: String): Boolean = id.matches(deviceIdPattern)
+
     fun readInventory(path: Path): List<Device> {
         val input = readDocument(path.toAbsolutePath().normalize(), 256 * 1024)
         val rows = input.path("devices")
@@ -59,7 +61,7 @@ internal object HarmonyOsDevicePool {
             val kind = row.path("kind").asText()
             val system = row.path("system").asText()
             val api = row.path("api")
-            require(row.path("id").isTextual && id.matches(deviceIdPattern) && kind in deviceTypes && system in systems &&
+            require(row.path("id").isTextual && validDeviceId(id) && kind in deviceTypes && system in systems &&
                 api.isIntegralNumber && api.canConvertToInt() && api.asInt() in 1..999) { "Invalid device inventory entry." }
             Device(id, kind, system, api.asInt())
         }.also { devices -> require(devices.distinctBy { it.id }.size == devices.size) { "Duplicate device inventory entry." } }
@@ -138,7 +140,9 @@ internal object HarmonyOsDevicePool {
         do {
             val roundEnds = System.nanoTime() + Duration.ofSeconds(10).toNanos()
             val attemptEnd = if (wait.isZero) roundEnds else minOf(roundEnds, stop)
-            val available = hdc.listDevices().toSet()
+            val discoveryBudget = attemptEnd - System.nanoTime()
+            if (discoveryBudget <= 0) break
+            val available = hdc.listDevices(Duration.ofNanos(discoveryBudget)).toSet()
             for (candidate in matching) {
                 if (candidate.id !in available ||
                     HarmonyOsSessionSupport.probeDeviceLock(candidate.id) != HarmonyOsSessionSupport.DeviceLockStatus.AVAILABLE) continue

@@ -22,7 +22,7 @@ internal data class HarmonyOSScreenFrame(val bytes: ByteArray, val capturedAt: L
 internal class HarmonyOSHostFrameRecording(
     private val out: Sink,
     private val ffmpeg: Path,
-    private val maxDuration: Duration,
+    maxDuration: Duration,
     private val maxBytes: Long,
     private val stopTimeout: Duration,
     private val deduplicateFrames: Boolean,
@@ -81,13 +81,14 @@ internal class HarmonyOSHostFrameRecording(
     override fun close() {
         if (!accepting) return
         synchronized(pending) { accepting = false }
-        val finishedAt = System.nanoTime()
-        val deadline = System.nanoTime() + stopTimeout.toNanos()
+        val closedAt = System.nanoTime()
+        val finishedAt = minOf(closedAt, endNanos)
+        val truncatedByDuration = closedAt >= endNanos
+        val deadline = closedAt + stopTimeout.toNanos()
         try {
             writer.join(stopTimeout.toMillis().coerceAtLeast(1))
             if (writer.isAlive) throw IOException("Host recording could not flush its frame queue.")
             failure?.let { throw it }
-            if (finishedAt > endNanos) throw IOException("Host recording exceeded its configured duration.")
             if (frames.isEmpty()) throw IOException("Host recording did not capture a frame.")
             val manifest = directory.resolve("frames.ffconcat")
             Files.writeString(manifest, buildString {
@@ -109,8 +110,9 @@ internal class HarmonyOSHostFrameRecording(
                 sink.writeAll(source)
                 sink.flush()
             }
-            logger.info("HarmonyOS host recording: frames={} duplicates={} deduplicateFrames={} dropped={} durationMs={}",
-                frames.size, duplicates, deduplicateFrames, dropped.get(), Duration.ofNanos(finishedAt - startNanos).toMillis())
+            logger.info("HarmonyOS host recording: frames={} duplicates={} deduplicateFrames={} dropped={} durationMs={} truncatedByDuration={}",
+                frames.size, duplicates, deduplicateFrames, dropped.get(), Duration.ofNanos(finishedAt - startNanos).toMillis(),
+                truncatedByDuration)
         } finally {
             if (writer.isAlive) writer.interrupt()
             if (!writer.isAlive) directory.toFile().deleteRecursively()

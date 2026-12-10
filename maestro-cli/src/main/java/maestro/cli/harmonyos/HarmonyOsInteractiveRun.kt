@@ -1,6 +1,9 @@
 package maestro.cli.harmonyos
 
+import maestro.cli.CliError
+import org.slf4j.LoggerFactory
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -19,10 +22,20 @@ internal class HarmonyOsInteractiveRun(root: Path, attemptId: String) {
         private set
 
     init {
-        Files.createFile(root.resolve("$attemptId.interactive"))
+        try {
+            Files.createFile(root.resolve("$attemptId.interactive"))
+        } catch (_: FileAlreadyExistsException) {
+            throw CliError("The interactive marker for this attempt already exists. Start a new attempt with a fresh output directory.")
+        }
     }
 
-    fun markReleased() { try { Files.createFile(release) } catch (_: IOException) { /* Release is unconfirmed for the caller. */ } }
+    fun markReleased() {
+        try {
+            Files.createFile(release)
+        } catch (error: IOException) {
+            logger.warn("Could not write the HarmonyOS interactive release marker. Device release is unconfirmed for the caller.", error)
+        }
+    }
 
     fun shouldStop(): Boolean {
         if (Files.isRegularFile(stopFile, LinkOption.NOFOLLOW_LINKS)) stopRequested = true
@@ -36,9 +49,8 @@ internal class HarmonyOsInteractiveRun(root: Path, attemptId: String) {
     }
 
     fun preview(bytes: ByteArray) {
-        if (!wantsPreview()) return
+        if (bytes.size > 4 * 1024 * 1024 || !wantsPreview()) return
         lastPreview = System.nanoTime()
-        if (bytes.size > 4 * 1024 * 1024) return
         try {
             val staging = Files.createTempFile(frame.parent, ".preview-", ".tmp")
             try {
@@ -50,5 +62,9 @@ internal class HarmonyOsInteractiveRun(root: Path, attemptId: String) {
         } catch (_: IOException) {
             // A dropped preview frame must not change a Flow's outcome.
         }
+    }
+
+    private companion object {
+        val logger = LoggerFactory.getLogger(HarmonyOsInteractiveRun::class.java)
     }
 }
