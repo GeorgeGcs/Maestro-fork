@@ -147,6 +147,13 @@ class HarmonyOsPreflightProcessTest {
         val stdout = root.resolve("bridge.stdout.jsonl")
         val stderr = root.resolve("bridge.stderr.log")
         val process = ProcessBuilder(HarmonyOsPreflightProcessFixture.javaExecutable(), "@${root.resolve("bridge-java.args")}")
+            .apply {
+                // The fake HDC is a JVM. Launcher banners on stderr would simulate a discovery
+                // error even when this fixture is supposed to return a clean [Empty] result.
+                for (option in listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")) {
+                    environment().remove(option)
+                }
+            }
             .redirectOutput(stdout.toFile()).redirectError(stderr.toFile()).start()
         val started = process.info().startInstant()
         if (started.isEmpty) {

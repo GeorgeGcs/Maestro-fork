@@ -175,6 +175,7 @@ dependencies {
     implementation(libs.posthog)
     implementation(libs.dadb)
     implementation(libs.picocli)
+    implementation("net.java.dev.jna:jna:5.14.0")
     implementation(libs.jackson.core.databind)
     implementation(libs.jackson.module.kotlin)
     implementation(libs.jackson.dataformat.yaml)

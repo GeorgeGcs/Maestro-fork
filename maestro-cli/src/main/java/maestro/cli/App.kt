@@ -48,6 +48,7 @@ import maestro.cli.command.StudioCommand
 import maestro.cli.command.TestCommand
 import maestro.cli.insights.TestAnalysisManager
 import maestro.cli.harmonyos.HarmonyOsBridgeStdout
+import maestro.cli.harmonyos.HarmonyOsWindowsArguments
 import maestro.cli.mcp.claimMcpStdout
 import maestro.cli.update.Updates
 import maestro.cli.util.ChangeLogUtils
@@ -131,7 +132,8 @@ private fun printVersion() {
     println(props["version"])
 }
 
-fun main(args: Array<String>) {
+fun main(launcherArgs: Array<String>) {
+    val args = HarmonyOsWindowsArguments.restore(launcherArgs)
     // Must run before any other init: analytics notices, dependency banners, and
     // kotlin-logging's first-load message will otherwise land on the MCP JSON-RPC
     // channel and break the handshake for strict clients like Claude Desktop.
