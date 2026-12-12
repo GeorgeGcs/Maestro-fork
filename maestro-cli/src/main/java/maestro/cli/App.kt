@@ -31,6 +31,7 @@ import maestro.cli.command.DownloadSamplesCommand
 import maestro.cli.command.DriverCommand
 import maestro.cli.command.HarmonyOsBridgeCommand
 import maestro.cli.command.HarmonyOsDevicePoolCommand
+import maestro.cli.command.HarmonyOsFlowInputsCommand
 import maestro.cli.command.HarmonyOsPrepareAppCommand
 import maestro.cli.command.HarmonyOsRecoveryCommand
 import maestro.cli.command.HarmonyOsCleanupRecoveryCommand
@@ -84,6 +85,7 @@ import kotlin.system.exitProcess
         McpCommand::class,
         HarmonyOsBridgeCommand::class,
         HarmonyOsDevicePoolCommand::class,
+        HarmonyOsFlowInputsCommand::class,
         HarmonyOsPrepareAppCommand::class,
         HarmonyOsRecoveryCommand::class,
         HarmonyOsCleanupRecoveryCommand::class,
@@ -134,7 +136,7 @@ fun main(args: Array<String>) {
     // kotlin-logging's first-load message will otherwise land on the MCP JSON-RPC
     // channel and break the handshake for strict clients like Claude Desktop.
     if (args.firstOrNull() == "mcp") claimMcpStdout()
-    if (args.any { it in setOf("harmonyos-bridge", "harmonyos-device-pool", "harmonyos-prepare-app") }) {
+    if (args.any { it in setOf("harmonyos-bridge", "harmonyos-device-pool", "harmonyos-prepare-app", "harmonyos-flow-inputs") }) {
         HarmonyOsBridgeStdout.claim()
     }
 

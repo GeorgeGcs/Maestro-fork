@@ -114,6 +114,33 @@ class HarmonyOsCliAgentReportTest {
     }
 
     @Test
+    fun `a completion hook and recovered retry in a later Flow cannot replace the terminal step`() {
+        val (report, flow) = create()
+        val primary = IllegalStateException("device lost focus")
+        fun run(name: String, failures: List<Throwable>, terminal: Throwable?) {
+            val observer = report.flow(flow.toFile(), Files.createDirectories(report.directory.resolve("flows/$name")))
+            observer.onFlowStart()
+            failures.forEachIndexed { index, error ->
+                val command = MaestroCommand(backPressCommand = BackPressCommand())
+                observer.starting(command)
+                observer.onCommandStart(command, index)
+                observer.onCommandFinished(command, CommandOutcome.Failed(error), 1, 2)
+            }
+            observer.finished(Orchestra.FlowResult(terminal == null, FlowDebugOutput(), ArtifactManifest(emptyList()), terminal))
+        }
+        run("first", listOf(primary, primary, IllegalStateException("hook")), primary)
+        run("second", listOf(IllegalStateException("recovered")), null)
+        report.finish(false)
+        val result = mapper.readTree(report.directory.resolve("result.json").toFile())["data"]
+        val entries = mapper.readTree(report.directory.resolve("evidence-index.json").toFile())["data"]["entries"]
+        val steps = entries.filter { !it["stepId"].isNull }
+        assertThat(steps).hasSize(4)
+        assertThat(result["error"]["message"].asText()).contains("device lost focus")
+        assertThat(result["failedStepId"].asText()).isEqualTo(steps.first()["stepId"].asText())
+        assertThat(steps.last()["error"]["message"].asText()).contains("recovered")
+    }
+
+    @Test
     fun `recovered retry retains failure evidence but does not fail a passed flow`() {
         val (report, flow) = create()
         val observer = report.flow(flow.toFile(), Files.createDirectories(report.directory.resolve("flows/retry")))

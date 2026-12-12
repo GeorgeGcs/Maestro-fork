@@ -46,6 +46,25 @@ class HarmonyOsRecorderTest {
     }
 
     @Test
+    fun `editor snapshots include other text matches without extending agent snapshots`() = fixture { recorder, device, _ ->
+        device.queryTree = {
+            TreeNode(mutableMapOf("bounds" to "[0,0][80,120]"), listOf(
+                TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "text" to "Confirm")),
+                TreeNode(mutableMapOf("bounds" to "[5,35][75,65]", "accessibilityText" to "confirm", "error" to "Check input")),
+            ))
+        }
+        val agent = json(recorder.snapshot())["nodes"][2]
+        assertThat(agent.has("accessibilityText")).isFalse()
+        assertThat(agent.has("error")).isFalse()
+        val snapshot = json(recorder.previewSnapshot())
+        assertThat(snapshot["nodes"][2]["accessibilityText"].asText()).isEqualTo("confirm")
+        assertThat(snapshot["nodes"][2]["error"].asText()).isEqualTo("Check input")
+        assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", snapshot, "0.0")) }.code)
+            .isEqualTo("AMBIGUOUS_SELECTOR")
+        assertThat(device.commands).isEmpty()
+    }
+
+    @Test
     fun `node tap uses a literal unique selector and executes only once`() = fixture { recorder, device, _ ->
         val snapshot = json(recorder.snapshot())
         val result = json(recorder.action(nodeAction("tapOn", snapshot, "0.1")))

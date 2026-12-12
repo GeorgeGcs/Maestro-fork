@@ -355,7 +355,7 @@ class TestCommand : Callable<Int> {
         val debugOutputPath = TestDebugReporter.getDebugOutputPath()
 
         // Track test execution start
-        val flowCount = executionPlan.flowsToRun.size
+        val flowCount = executionPlan.flowsToRun.size + executionPlan.sequence.flows.size
         val platform = parent?.platform ?: "unknown"
         val deviceCount = getDeviceCount(executionPlan)
 
@@ -497,10 +497,11 @@ class TestCommand : Callable<Int> {
             else -> 1
         }
 
-        val warning = "Requested $requestedShards shards, " +
-                "but it cannot be higher than the number of flows (${plan.flowsToRun.size}). " +
-                "Will use $effectiveShards shards instead."
-        if (shardAll == null && requestedShards > plan.flowsToRun.size) PrintUtils.warn(warning)
+        if (shardAll == null && requestedShards > effectiveShards) {
+            val reason = if (onlySequenceFlows) "ordered flows run together"
+                else "only ${plan.flowsToRun.size} flows can be split"
+            PrintUtils.warn("Requested $requestedShards shards, but $reason. Will use $effectiveShards instead.")
+        }
 
         val chunkPlans = makeChunkPlans(plan, effectiveShards, onlySequenceFlows)
 

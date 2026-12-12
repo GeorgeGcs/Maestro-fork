@@ -127,18 +127,23 @@ internal class HarmonyOsRecorder(
             durations.entries.joinToString(" ") { (phase, nanos) -> "${phase}Ms=${nanos / 1_000_000}" }
     }
 
-    override fun snapshot(stopRequested: () -> Boolean): Any {
+    override fun snapshot(stopRequested: () -> Boolean): Any = snapshot(stopRequested, preview = false)
+
+    // The editor matches four text fields. Keep the published agent.snapshot v1/v2 shape unchanged.
+    override fun previewSnapshot(): Any = snapshot({ false }, preview = true)
+
+    private fun snapshot(stopRequested: () -> Boolean, preview: Boolean): Any {
         current = null
         val budget = CaptureBudget(stopRequested)
         try {
-            return captureSnapshot(budget)
+            return captureSnapshot(budget, preview)
         } catch (error: Exception) {
             System.err.println("MAESTRO_RECORDER_SNAPSHOT_FAILED ${budget.describe()} cause=${error.javaClass.simpleName}")
             throw error
         }
     }
 
-    private fun captureSnapshot(budget: CaptureBudget): Any {
+    private fun captureSnapshot(budget: CaptureBudget, preview: Boolean): Any {
         val (width, height) = driver.recorderDisplaySize
         fun hierarchy(phase: String): TreeNode = budget.measure(phase) { timeout ->
             budget.reads++
@@ -183,13 +188,18 @@ internal class HarmonyOsRecorder(
             if (element != null && element.bounds.width > 0 && element.bounds.height > 0) {
                 nodes[id] = node
                 val bounds = element.bounds
-                output += mapOf(
+                output += mutableMapOf<String, Any?>(
                     "nodeId" to id, "parentId" to parentId,
                     "text" to node.attributes["text"].orEmpty(), "hintText" to node.attributes["hintText"].orEmpty(),
                     "resourceId" to node.attributes["resource-id"].orEmpty(), "className" to node.attributes["class"].orEmpty(),
                     "bounds" to mapOf("left" to bounds.x, "top" to bounds.y, "right" to bounds.x + bounds.width, "bottom" to bounds.y + bounds.height),
                     "enabled" to node.enabled, "clickable" to node.clickable,
-                )
+                ).apply {
+                    if (preview) {
+                        node.attributes["accessibilityText"]?.let { put("accessibilityText", it) }
+                        node.attributes["error"]?.let { put("error", it) }
+                    }
+                }
                 parent = id
             }
             node.children.forEachIndexed { index, child -> visit(child, "$id.$index", parent) }
@@ -313,7 +323,7 @@ internal class HarmonyOsRecorder(
                 }
             }
             if (result.success && reportingFailure == null) attempt.finishSuccess()
-            else attempt.finishFailure(executionFailure ?: result.debugOutput.exception
+            else attempt.finishFailure(result.terminalFailure ?: executionFailure ?: result.debugOutput.exception
                 ?: reportingFailure
                 ?: AgentProtocolException(AgentError("transport", "EXECUTOR_LOST", "Orchestra returned no successful outcome or failure cause.")))
         } catch (error: Throwable) {

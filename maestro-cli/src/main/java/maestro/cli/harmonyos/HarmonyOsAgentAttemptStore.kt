@@ -234,6 +234,17 @@ internal class AgentAttempt internal constructor(
         return stepId
     }
 
+    @get:Synchronized
+    val failedStepId: String? get() = data["failedStepId"] as String?
+
+    /** Keep every failed attempt in evidence, but link the result to the failure that ended the Flow. */
+    @Synchronized fun selectFailure(stepId: String?) {
+        if (stepId == failedStepId) return
+        require(stepId == null || entries.any { it["stepId"] == stepId && it["error"] != null })
+        data["failedStepId"] = stepId
+        persist()
+    }
+
     @Synchronized fun finishStep(stepId: String, status: String, error: AgentError? = null) {
         require(status in setOf("passed", "failed", "blocked", "cancelled", "unknown", "skipped"))
         val entry = entries.first { it["stepId"] == stepId }

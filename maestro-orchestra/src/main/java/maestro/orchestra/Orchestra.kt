@@ -242,6 +242,9 @@ class Orchestra(
         val success: Boolean,
         val debugOutput: FlowDebugOutput,
         val artifactManifest: ArtifactManifest,
+        // A command recovered by retry stays in the step history, not in the terminal result.
+        @get:com.fasterxml.jackson.annotation.JsonIgnore
+        val terminalFailure: Throwable? = null,
     )
 
     /** The flow's declared app, with `${...}` evaluated. Null when it has none or it doesn't evaluate. */
@@ -436,6 +439,7 @@ class Orchestra(
                 success = onCompleteSuccess && flowSuccess,
                 debugOutput = artifactsGenerator.debugOutput,
                 artifactManifest = artifactsGenerator.artifactManifest,
+                terminalFailure = cause.takeIf { flowFailed },
             )
         }
     }

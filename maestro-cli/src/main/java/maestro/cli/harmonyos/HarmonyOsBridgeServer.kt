@@ -37,6 +37,7 @@ internal data class RecorderConfig(
 
 internal interface RecorderConnection {
     fun snapshot(stopRequested: () -> Boolean = { false }): Any
+    fun previewSnapshot(): Any = snapshot()
     fun action(parameters: JsonNode): Any
 }
 
@@ -144,7 +145,7 @@ internal class HarmonyOsBridgeServer(
                     "devices" -> devices(request)
                     "snapshot" -> {
                         request.params.onlyFields()
-                        success(request, connection.snapshot())
+                        success(request, connection.previewSnapshot())
                     }
                     "action" -> success(request, connection.action(request.params))
                     "connect" -> throw RecorderError("ALREADY_CONNECTED", "Disconnect the current device before connecting again.")

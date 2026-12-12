@@ -215,6 +215,10 @@ class TestSuiteInteractor(
                 val result = agentObserver?.finished(execution) ?: execution
                 flowStatus = if (result.success) FlowStatus.SUCCESS else FlowStatus.ERROR
                 debugOutput = result.debugOutput
+                if (!result.success) {
+                    val cause = result.terminalFailure ?: debugOutput.exception
+                    errorMessage = cause?.message?.takeIf(String::isNotBlank) ?: cause?.javaClass?.simpleName
+                }
             } catch (e: Exception) {
                 agentObserver?.aborted(e)
                 if (agentReport?.interactive?.stopRequested == true && e is java.util.concurrent.CancellationException) throw e
@@ -232,7 +236,7 @@ class TestSuiteInteractor(
                 status = flowStatus,
                 duration = flowDuration,
                 shardIndex = shardIndex,
-                error = debugOutput.exception?.message,
+                error = errorMessage,
             )
         )
 
@@ -270,7 +274,7 @@ class TestSuiteInteractor(
                 status = flowStatus,
                 failure = if (flowStatus == FlowStatus.ERROR) {
                     TestExecutionSummary.Failure(
-                        message = shardPrefix + (errorMessage ?: debugOutput.exception?.message ?: "Unknown error"),
+                        message = shardPrefix + (errorMessage ?: "Unknown error"),
                     )
                 } else null,
                 duration = flowDuration,

@@ -144,6 +144,9 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
         internal val retryTrace = HarmonyOsRetryTrace(attempt.runId, attempt.attemptId,
             flowFile.absolutePath, sourceHashes[flowFile.toPath().toAbsolutePath().normalize().toString()])
         private val failedSteps = linkedSetOf<String>()
+        private val previousFailure = failure
+        private val previousStepId = attempt.failedStepId
+        private val failureSteps = IdentityHashMap<Throwable, String>()
         private var indexed = false
         private val sourceIndices = collectCommands(commands).mapNotNull { it.sourceInfo }.groupBy { it.path }.values
             .flatMap { infos -> infos.distinctBy { it.startOffset }.sortedBy { it.startOffset }.mapIndexed { index, info -> sourceKey(info) to index } }.toMap()
@@ -238,6 +241,8 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
                 CommandOutcome.Skipped, CommandOutcome.Warned -> attempt.finishStep(id, "skipped")
                 is CommandOutcome.Failed -> {
                     failure = outcome.error
+                    // A child and its enclosing block may report the same throwable. Keep the child.
+                    failureSteps.putIfAbsent(outcome.error, id)
                     failedSteps += id
                     val error = HarmonyOsAgentProtocol.error(outcome.error)
                     attempt.finishStep(id, failureStatus(error), error)
@@ -295,7 +300,14 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
             }
             val manifest = artifactsDir.resolve("manifest.json")
             if (Files.isRegularFile(manifest)) attempt.recordManifest(manifest)
-            if (!result.success && failure == null) failure = result.debugOutput.exception
+            if (result.success) {
+                // A later Flow may recover on retry after an earlier Flow in this suite failed.
+                failure = previousFailure
+                attempt.selectFailure(previousStepId)
+            } else {
+                failure = result.terminalFailure ?: failure ?: result.debugOutput.exception
+                failureSteps[failure]?.let(attempt::selectFailure)
+            }
             indexed = true
         }
 

@@ -51,10 +51,8 @@ object WorkspaceExecutionPlanner {
             ?: directories.firstNotNullOfOrNull { findConfigFile(it) }
 
         val flowFiles = files.filter { isFlowFile(it, resolvedConfigPath) }
-        val flowFilesInDirs: List<Path> = directories.flatMap { dir -> Files
-            .walk(dir)
-            .filter { isFlowFile(it, resolvedConfigPath) }
-            .toList()
+        val flowFilesInDirs: List<Path> = directories.flatMap { dir ->
+            Files.walk(dir).use { entries -> entries.filter { isFlowFile(it, resolvedConfigPath) }.toList() }
         }
         if (flowFilesInDirs.isEmpty() && flowFiles.isEmpty()) {
             throw ValidationError("""
@@ -185,7 +183,7 @@ object WorkspaceExecutionPlanner {
         return YamlCommandReader.readCommands(topLevelFlowPath)
     }
 
-    private fun findConfigFile(input: Path): Path? {
+    fun findConfigFile(input: Path): Path? {
         return input.resolve("config.yaml")
             .takeIf { it.exists() }
             ?: input.resolve("config.yml")

@@ -25,7 +25,9 @@ class HarmonyOSRetryTraceIntegrationTest {
         val device = SimulatedHarmonyOSDevice()
         val events = mutableListOf<RetryExecutionEvent>()
         withFlow(device, events) { orchestra, commands ->
-            assertThat(runBlocking { orchestra.runFlow(commands) }.success).isTrue()
+            val result = runBlocking { orchestra.runFlow(commands) }
+            assertThat(result.success).isTrue()
+            assertThat(result.terminalFailure).isNull()
         }
         assertThat(device.tapCount).isEqualTo(2)
         assertThat(device.launchedApps).hasSize(2)
@@ -48,14 +50,41 @@ class HarmonyOSRetryTraceIntegrationTest {
         assertThat(events.last().outcome).isEqualTo("interrupted")
     }
 
+    @Test
+    fun `suite reports the device error after a recovered assertion and before a failed completion hook`() {
+        val device = SimulatedHarmonyOSDevice(rejectTap = true)
+        val yaml = """
+            appId: org.example.harmonyos.flowfixture
+            onFlowComplete:
+              - assertTrue: ${'$'}{false}
+            ---
+            - evalScript: ${'$'}{output.attempt = 0}
+            - retry:
+                maxRetries: 1
+                commands:
+                  - assertTrue: ${'$'}{++output.attempt > 1}
+            - launchApp
+            - tapOn:
+                id: open-form
+                retryTapIfNoChange: false
+        """.trimIndent()
+        withFlow(device, mutableListOf(), suite = true, yaml = yaml) { orchestra, commands ->
+            val result = runBlocking { orchestra.runFlow(commands) }
+            assertThat(result.success).isFalse()
+            assertThat(result.terminalFailure).isInstanceOf(HarmonyOSCommandException::class.java)
+            assertThat(device.tapCount).isEqualTo(1)
+        }
+    }
+
     private fun withFlow(device: SimulatedHarmonyOSDevice, events: MutableList<RetryExecutionEvent>,
+        suite: Boolean = false, yaml: String? = null,
         block: (Orchestra, List<maestro.orchestra.MaestroCommand>) -> Unit) {
         TempFileHandler().use { temporary ->
             val root = temporary.createTempDirectory("harmonyos-retry-").toPath()
             val workspace = Files.createDirectory(root.resolve("workspace"))
             val artifacts = Files.createDirectory(root.resolve("artifacts"))
             val source = workspace.resolve("retry.yaml")
-            Files.writeString(source, """
+            Files.writeString(source, yaml ?: """
                 appId: org.example.harmonyos.flowfixture
                 ---
                 - evalScript: ${'$'}{output.retryAttempt = 0}
@@ -81,7 +110,8 @@ class HarmonyOSRetryTraceIntegrationTest {
                     override fun onRetryExecution(event: RetryExecutionEvent) { events += event }
                 }
                 block(Orchestra(maestro, artifactsDir = artifacts, lookupTimeoutMs = 0, optionalLookupTimeoutMs = 0,
-                    scope = scope, listeners = listOf(observer)), commands)
+                    scope = scope, listeners = listOf(observer),
+                    onCommandFailed = { _, _, e -> if (suite) Orchestra.ErrorResolution.FAIL else throw e }), commands)
             }
         }
     }
