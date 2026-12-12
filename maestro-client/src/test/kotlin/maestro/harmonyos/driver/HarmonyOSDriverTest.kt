@@ -650,6 +650,52 @@ class HarmonyOSDriverTest {
     }
 
     @Test
+    fun `host recording captures the first frame and samples through continuous foreground work`(
+        @org.junit.jupiter.api.io.TempDir directory: java.nio.file.Path,
+    ) {
+        val device = Device().apply { size = 80 to 120 }
+        val encoder = directory.resolve("missing-video-encoder")
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(hostRecordingFfmpeg = encoder))
+        driver.open()
+        try {
+            val recording = driver.startScreenRecording(Buffer())
+            assertThat(device.screenshots).isEqualTo(2) // open and startRecording
+            val sampled = java.util.concurrent.CountDownLatch(1)
+            device.beforeScreenshot = { sampled.countDown() }
+            val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()
+            while (System.nanoTime() < deadline && sampled.count > 0) {
+                driver.contentDescriptor(false)
+                Thread.sleep(30)
+            }
+            val error = assertThrows(java.io.IOException::class.java) { recording.close() }
+            assertThat(error.message).contains(encoder.fileName.toString())
+            assertThat(sampled.count).isEqualTo(0L)
+            assertThat(device.recordingStarts).isEqualTo(0)
+        } finally {
+            driver.close()
+        }
+    }
+
+    @Test
+    fun `a timeout on the recording seed blocks more device actions and owns no recording`(
+        @org.junit.jupiter.api.io.TempDir directory: java.nio.file.Path,
+    ) {
+        val device = Device().apply { size = 80 to 120 }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(hostRecordingFfmpeg = directory.resolve("unused")))
+        driver.open()
+        try {
+            val error = HdcTimeoutException(Duration.ofSeconds(3))
+            device.screenshotFailure = error
+            assertThat(assertThrows(HdcTimeoutException::class.java) { driver.startScreenRecording(Buffer()) })
+                .isSameInstanceAs(error)
+            assertThat(assertThrows(HdcTimeoutException::class.java) { driver.inputText("after") }).isSameInstanceAs(error)
+            assertThat(device.commands).isEmpty()
+        } finally {
+            driver.close()
+        }
+    }
+
+    @Test
     fun `preview can sample when the flow is idle and stops on close`() {
         val device = Device().apply { size = 80 to 120 }
         val driver = driver(device)

@@ -36,6 +36,7 @@ internal class HarmonyOSHostFrameRecording(
     private val frames = mutableListOf<Pair<String, Long>>()
     private var savedBytes = 0L
     private var duplicates = 0
+    @Volatile private var lastAcceptedNanos = startNanos
     @Volatile private var accepting = true
     @Volatile private var failure: IOException? = null
     private val writer = Thread({ stageFrames() }, "maestro-harmonyos-host-video").apply {
@@ -45,10 +46,13 @@ internal class HarmonyOSHostFrameRecording(
 
     fun wantsFrame(): Boolean = accepting && failure == null && System.nanoTime() < endNanos
 
+    // A continuously busy Flow may never have the idle gap used by the preview.
+    fun sampleDue(): Boolean = wantsFrame() && System.nanoTime() - lastAcceptedNanos >= 2_000_000_000L
+
     fun offer(frame: HarmonyOSScreenFrame) {
         synchronized(pending) {
             if (frame.capturedAt !in startNanos until endNanos || !accepting || failure != null) return
-            if (!pending.offer(frame)) dropped.incrementAndGet()
+            if (pending.offer(frame)) lastAcceptedNanos = frame.capturedAt else dropped.incrementAndGet()
         }
     }
 

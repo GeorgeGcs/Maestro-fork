@@ -525,10 +525,18 @@ class HarmonyOSDriver(
         recordingFailure?.let { throw it }
         check(recording == null) { "This driver already owns a recording" }
         val host = config.hostRecordingFfmpeg?.let {
+            // Seed the timeline synchronously, including short recordings and consecutive segments.
+            // Acquire before allocating the encoder queue so a failed capture leaves no writer behind.
+            val first = query { device.previewFrame(frameTimeout()) }
+            if (!isFrame(first)) throw HdcException("Invalid first frame for host recording.")
             HarmonyOSHostFrameRecording(
                 out, it, config.recordingMaxDuration, config.recordingMaxBytes, config.recordingStopTimeout,
                 deduplicateFrames = config.hostRecordingDeduplicateFrames,
-            )
+            ).also { recording ->
+                val frame = HarmonyOSScreenFrame(first)
+                recording.offer(frame)
+                if (preview != null) pendingFrame.set(frame)
+            }
         }
         try {
             val current = host ?: transport.withLock { device.startScreenRecording(out, config) }
@@ -539,7 +547,8 @@ class HarmonyOSDriver(
                     synchronized(this@HarmonyOSDriver) {
                         if (closed) return
                         closed = true
-                        if (host != null) hostRecording = null
+                        // Complete any in-flight sample before sealing the current segment.
+                        if (host != null) transport.withLock { hostRecording = null }
                         try {
                             if (host != null) current.close() else transport.withLock { current.close() }
                         } catch (error: Throwable) {
@@ -591,24 +600,36 @@ class HarmonyOSDriver(
         }
     }
 
+    private fun frameTimeout() = minOf(config.commandTimeout, Duration.ofSeconds(3))
+    private fun isFrame(bytes: ByteArray) = bytes.size in 8..8 * 1024 * 1024 &&
+        bytes.copyOf(8).contentEquals(PNG_SIGNATURE)
+
     private fun sampleFrame() {
         if (!opened || queryFailure != null) return
         val viewer = preview?.takeIf { it.wantsFrame() }
         val recorder = hostRecording?.takeIf { it.wantsFrame() }
         if (viewer == null && recorder == null) return
-        val saved = pendingFrame.getAndSet(null)?.takeIf { System.nanoTime() - it.capturedAt <= 2_000_000_000 }
+        // Explicit screenshots already went to the encoder while the transport was held.
+        val saved = if (viewer == null) null else pendingFrame.getAndSet(null)
+            ?.takeIf { System.nanoTime() - it.capturedAt <= 2_000_000_000 }
         val frame = saved ?: try {
-            if (!transport.tryLock(0, TimeUnit.NANOSECONDS)) return
+            // Only an active, overdue recording may queue briefly behind foreground I/O.
+            // The fair lock still serializes every command and lets waiting actions go first.
+            if (!transport.tryLock(if (recorder?.sampleDue() == true) 500L else 0L, TimeUnit.MILLISECONDS)) return
             try {
-                if (!opened || queryFailure != null || System.nanoTime() - lastForegroundIo < 350_000_000) return
+                if (!opened || queryFailure != null) return
+                val active = recorder?.takeIf { hostRecording === it && it.wantsFrame() }
+                if (active == null && (viewer == null || preview !== viewer)) return
+                if (System.nanoTime() - lastForegroundIo < 350_000_000 && active?.sampleDue() != true) return
                 val bytes = try {
-                    device.previewFrame(minOf(config.commandTimeout, Duration.ofSeconds(3)))
+                    device.previewFrame(frameTimeout())
                 } catch (error: HdcTimeoutException) {
                     // Like an explicit screenshot, a timed-out command may still be running remotely.
                     queryFailure = error
                     throw error
                 }
-                HarmonyOSScreenFrame(bytes)
+                if (!isFrame(bytes)) return
+                HarmonyOSScreenFrame(bytes).also { active?.offer(it) }
             } finally {
                 transport.unlock()
             }
@@ -618,9 +639,6 @@ class HarmonyOSDriver(
             Thread.currentThread().interrupt()
             return
         }
-        if (frame.bytes.size !in 8..8 * 1024 * 1024 ||
-            !frame.bytes.copyOf(8).contentEquals(PNG_SIGNATURE)) return
-        recorder?.offer(frame)
         if (viewer != null && preview === viewer) viewer.publish(frame.bytes)
     }
 
@@ -677,7 +695,11 @@ class HarmonyOSDriver(
         return query {
             val bytes = device.screenshot(timeout)
             val image = decodeScreenshot(bytes)
-            if (frameSampler != null && (preview != null || hostRecording != null)) pendingFrame.set(HarmonyOSScreenFrame(bytes))
+            if ((preview != null || hostRecording != null) && isFrame(bytes)) {
+                val frame = HarmonyOSScreenFrame(bytes)
+                hostRecording?.offer(frame)
+                if (preview != null) pendingFrame.set(frame)
+            }
             Screenshot(bytes, image)
         }
     }
