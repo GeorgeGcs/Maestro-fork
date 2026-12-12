@@ -111,6 +111,11 @@ object YamlCommandReader {
         MaestroFlowParser.checkSyntax(maestroCode, flowPath)
     }
 
+    /** Validate both documents without resolving referenced scripts, media or child Flows. */
+    fun checkFlowSyntax(source: String, path: Path) = mapParsingErrors(path) {
+        MaestroFlowParser.checkFlowSyntax(source, path)
+    }
+
     private fun <T> mapParsingErrors(path: Path, block: () -> T): T {
         try {
             return block()

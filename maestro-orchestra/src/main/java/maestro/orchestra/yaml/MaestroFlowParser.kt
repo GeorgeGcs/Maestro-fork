@@ -631,17 +631,17 @@ object MaestroFlowParser {
 
     fun checkSyntax(maestroCode: String, flowPath: Path?) {
         MAPPER.createParser(maestroCode).use { parser ->
-            val node = try {
-                parser.readValueAsTree<TreeNode>()
+            try {
+                val node: TreeNode? = parser.readValueAsTree<TreeNode>()
+                when {
+                    node == null -> checkFlowSyntax(maestroCode, flowPath)
+                    node.isArray -> checkCommandListSyntax(maestroCode, flowPath)
+                    node.isObject && (node.get("appId") != null || parser.nextToken() != null) ->
+                        checkFlowSyntax(maestroCode, flowPath)
+                    else -> checkCommandSyntax(maestroCode, flowPath)
+                }
             } catch (e: JsonProcessingException) {
                 throw wrapException(e, parser, flowPath ?: Paths.get("/syntax-checker"), maestroCode)
-            }
-            if (node.isArray) {
-                checkCommandListSyntax(maestroCode, flowPath)
-            } else if (node.isObject && parser.nextToken() != null) {
-                checkFlowSyntax(maestroCode, flowPath)
-            } else {
-                checkCommandSyntax(maestroCode, flowPath)
             }
         }
     }
@@ -652,7 +652,7 @@ object MaestroFlowParser {
             try {
                 parseCommands(parser, ctx)
             } catch (e: Throwable) {
-                throw wrapException(e, parser, Paths.get("/syntax-checker"), maestroCode)
+                throw wrapException(e, parser, flowPath ?: Paths.get("/syntax-checker"), maestroCode)
             }
         }
     }
@@ -666,27 +666,28 @@ object MaestroFlowParser {
                     .readValue<YamlFluentCommand>(parser)
                 requireEnd(parser)
             } catch (e: Throwable) {
-                throw wrapException(e, parser, Paths.get("/syntax-checker"), command)
+                throw wrapException(e, parser, flowPath ?: Paths.get("/syntax-checker"), command)
             }
         }
     }
 
-    private fun checkFlowSyntax(flow: String, flowPath: Path?) {
+    fun checkFlowSyntax(flow: String, flowPath: Path?) {
         val ctx = parseContextFor(flow, flowPath)
         MAPPER.createParser(flow).use { parser ->
             try {
                 parseConfig(parser, ctx)
                 parseCommands(parser, ctx)
             } catch (e: Throwable) {
-                throw wrapException(e, parser, Paths.get("/syntax-checker"), flow)
+                throw wrapException(e, parser, flowPath ?: Paths.get("/syntax-checker"), flow)
             }
         }
     }
 
     private fun parseCommands(parser: JsonParser, ctx: ParseContext): List<YamlFluentCommand> {
-        if (parser.nextToken() != JsonToken.START_ARRAY) {
+        val token = parser.nextToken()
+        if (token != JsonToken.START_ARRAY) {
             throw ParseException(
-                location = parser.currentLocation(),
+                location = if (token == null) ctx.endOfContent() else parser.currentTokenLocation(),
                 title = "Commands Section Required",
                 errorMessage = """
                     |Flow files must have a list of commands after the config section. Eg:
@@ -722,10 +723,19 @@ object MaestroFlowParser {
         }
     }
 
+    // A parser at EOF may point past the editor's last line. Anchor missing sections in the file.
+    @Suppress("DEPRECATION")
+    private fun ParseContext.endOfContent(): JsonLocation {
+        val index = lines.indexOfLast { it.isNotBlank() }.coerceAtLeast(0)
+        val column = lines[index].length.coerceAtLeast(1)
+        return JsonLocation(path, offsetOf(index + 1, column).toLong(), index + 1, column)
+    }
+
     private fun parseConfig(parser: JsonParser, ctx: ParseContext): YamlConfig {
-        if (parser.nextToken() != JsonToken.START_OBJECT) {
+        val token = parser.nextToken()
+        if (token != JsonToken.START_OBJECT) {
             throw ParseException(
-                location = parser.currentLocation(),
+                location = if (token == null) ctx.endOfContent() else parser.currentTokenLocation(),
                 title = "Config Section Required",
                 errorMessage = """
                     |Flow files must start with a config section. Eg:

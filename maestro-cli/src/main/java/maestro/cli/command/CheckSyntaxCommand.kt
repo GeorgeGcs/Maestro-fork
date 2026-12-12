@@ -10,7 +10,7 @@ import java.util.concurrent.Callable
 @CommandLine.Command(
     name = "check-syntax",
     description = [
-        "Check syntax of Maestro code"
+        "Check a complete Maestro Flow file. Use --fragment or stdin for individual commands."
     ]
 )
 class CheckSyntaxCommand : Callable<Int> {
@@ -20,6 +20,9 @@ class CheckSyntaxCommand : Callable<Int> {
         description = ["Check syntax of Maestro flow file or \"-\" for stdin"],
     )
     private lateinit var file: File
+
+    @CommandLine.Option(names = ["--fragment"], description = ["Also allow a command or command list without a Flow header"])
+    private var fragment = false
 
     override fun call(): Int {
         val maestroCode = if (file.path == "-") {
@@ -31,7 +34,8 @@ class CheckSyntaxCommand : Callable<Int> {
         if (maestroCode.isBlank()) throw CliError("Maestro code is empty.")
         try {
             val flowPath = if (file.path == "-") null else file.toPath()
-            YamlCommandReader.checkSyntax(maestroCode, flowPath)
+            if (fragment || flowPath == null) YamlCommandReader.checkSyntax(maestroCode, flowPath)
+            else YamlCommandReader.checkFlowSyntax(maestroCode, flowPath)
             println("OK")
         } catch (e: SyntaxError) {
             throw CliError(e.message)
