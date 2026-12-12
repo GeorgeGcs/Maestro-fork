@@ -31,12 +31,13 @@ internal class SourceInfoTest {
             |- back
         """.trimMargin("|")
 
-        val commands = parseFlow(Paths.get("/spike/flow.yaml"), yaml)
+        val flowPath = Paths.get("/spike/flow.yaml")
+        val commands = parseFlow(flowPath, yaml)
         val userCommands = commands.drop(1) // drop synthetic applyConfig
 
         userCommands[0].sourceInfo!!.let {
             it.assertMatches("launchApp")
-            assertThat(it.path).isEqualTo("/spike/flow.yaml")
+            assertThat(it.path).isEqualTo(flowPath.toAbsolutePath().toString())
             assertThat(it.source).isEqualTo(yaml)
         }
         userCommands[1].sourceInfo!!.assertMatches("""

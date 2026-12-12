@@ -938,16 +938,11 @@ data class RepeatCommand(
 
     override val originalDescription: String
         get() {
-            val timesInt = times?.toIntOrNull() ?: 1
-
             return when {
-                condition != null && timesInt > 1 -> {
-                    "Repeat while ${condition.description()} (up to $timesInt times)"
-                }
-                condition != null -> {
-                    "Repeat while ${condition.description()}"
-                }
-                timesInt > 1 -> "Repeat $timesInt times"
+                condition != null && times != null -> "Repeat while ${condition.description()} (up to $times times)"
+                condition != null -> "Repeat while ${condition.description()}"
+                times == "1" -> "Repeat once"
+                times != null -> "Repeat $times times"
                 else -> "Repeat indefinitely"
             }
         }

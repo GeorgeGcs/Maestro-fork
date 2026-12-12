@@ -153,7 +153,7 @@ class RequiredClaimTest {
         ArgumentKind.ENUM -> values!!.first()
         ArgumentKind.ARRAY -> "[]"
         ArgumentKind.OBJECT -> "{}"
-        ArgumentKind.STRING -> "\"$referencedFlow\""
+        ArgumentKind.STRING -> "\"${referencedFlow.replace('\\', '/')}\""
         ArgumentKind.SELECTOR, ArgumentKind.ANY -> "\"placeholder\""
     }
 

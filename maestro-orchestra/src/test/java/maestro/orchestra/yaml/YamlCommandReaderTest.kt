@@ -237,7 +237,7 @@ internal class YamlCommandReaderTest {
             ---
             - addMedia:
                 files:
-                  - "$media"
+                  - "${media.toString().replace('\\', '/')}"
             """.trimIndent()
         )
 

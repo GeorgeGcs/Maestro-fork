@@ -20,6 +20,7 @@
 package maestro.orchestra.yaml
 
 import com.fasterxml.jackson.core.JsonLocation
+import com.fasterxml.jackson.core.JsonParseException
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.core.JsonToken
@@ -37,6 +38,7 @@ import com.fasterxml.jackson.module.kotlin.MissingKotlinParameterException
 import maestro.orchestra.MaestroCommand
 import maestro.orchestra.SourceInfo
 import maestro.orchestra.WorkspaceConfig
+import maestro.orchestra.executionCount
 import maestro.orchestra.error.InvalidFlowFile
 import maestro.orchestra.error.MediaFileNotFound
 import maestro.orchestra.util.Env.EnvVariableMissingValueError
@@ -204,6 +206,15 @@ private fun SourceInfo.asJsonLocation(): JsonLocation =
 
 private fun wrapException(error: Throwable, parser: JsonParser, contentPath: Path, content: String): Exception {
     findException<FlowParseException>(error)?.let { return it }
+    findException<JsonParseException>(error)?.takeIf { it.originalMessage.startsWith("Duplicate field") }?.let { e ->
+        return FlowParseException(
+            location = e.location ?: parser.currentTokenLocation(),
+            contentPath = contentPath,
+            content = content,
+            title = e.originalMessage,
+            errorMessage = "Keep only one value for this key in the same YAML mapping.",
+        )
+    }
     // A path that resolves outside the workspace is its own well-typed error; hand it
     // back as-is instead of folding it into a generic parse-failure message.
     findException<PathOutsideScope>(error)?.let { return it }
@@ -319,12 +330,12 @@ private fun wrapException(error: Throwable, parser: JsonParser, contentPath: Pat
         )
     }
     findException<MismatchedInputException>(error)?.let { e ->
-        val path = e.path.joinToString(".") { it.fieldName }
+        val path = e.path.mapNotNull { it.fieldName }.joinToString(".").ifEmpty { "YAML value" }
         return FlowParseException(
             location = e.location ?: parser.currentLocation(),
             contentPath = contentPath,
             content = content,
-            title = "Incorrect Format: ${e.path.last().fieldName}",
+            title = "Incorrect Format: ${path.substringAfterLast('.')}",
             errorMessage = """
                 |The format for $path is incorrect
             """.trimMargin("|"),
@@ -438,6 +449,12 @@ private object YamlCommandDeserializer : JsonDeserializer<YamlFluentCommand>() {
         // propagate into nested YamlFluentCommand deserializations (e.g.
         // YamlRunFlow.commands lists).
         val command = ctxt.readValue<Any>(parser, commandType)
+        // Validate constants in nested commands and in check-syntax. Only the execution
+        // engine has an environment in which to resolve expressions.
+        when (command) {
+            is YamlRepeatCommand -> checkCount("repeat.times", command.times, commandLocation)
+            is YamlRetryCommand -> checkCount("retry.maxRetries", command.maxRetries, commandLocation)
+        }
 
         val nextToken = parser.nextToken()
         if (nextToken == JsonToken.END_OBJECT) {
@@ -483,6 +500,15 @@ private object YamlCommandDeserializer : JsonDeserializer<YamlFluentCommand>() {
         )
     }
 
+    private fun checkCount(field: String, value: String?, location: JsonLocation) {
+        if (value == null || value.contains("\${")) return
+        try {
+            executionCount(field, value)
+        } catch (error: IllegalArgumentException) {
+            throw ParseException(location, "Invalid $field", requireNotNull(error.message))
+        }
+    }
+
     private fun suggestCommandMessage(invalidCommand: String): String {
         val prefixCommands = if (invalidCommand.length < 3) emptyList() else allCommands.filter { it.startsWith(invalidCommand) || invalidCommand.startsWith(it) }
         val substringCommands = if (invalidCommand.length < 3) emptyList() else allCommands.filter { it.contains(invalidCommand) || invalidCommand.contains(it) }
@@ -518,6 +544,7 @@ object MaestroFlowParser {
 
     private val MAPPER = ObjectMapper(YAMLFactory().apply {
         disable(YAMLGenerator.Feature.WRITE_DOC_START_MARKER)
+        enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     }).apply {
         registerModule(KotlinModule.Builder().build())
         registerModule(SimpleModule().apply {
@@ -549,7 +576,9 @@ object MaestroFlowParser {
                 val reader = MAPPER.readerFor(YamlFluentCommand::class.java)
                     .withAttribute(PARSE_CONTEXT_ATTR, ctx)
                 val resolution = ResolutionContext(flowPath = flowPath, appId = appId, scope = scope)
-                return reader.readValue<YamlFluentCommand>(parser).toCommands(resolution)
+                val parsed = reader.readValue<YamlFluentCommand>(parser)
+                requireEnd(parser)
+                return parsed.toCommands(resolution)
             } catch (e: Throwable) {
                 throw wrapException(e, parser, flowPath, command)
             }
@@ -573,7 +602,7 @@ object MaestroFlowParser {
     fun parseWorkspaceConfig(configPath: Path, workspaceConfig: String): WorkspaceConfig {
         MAPPER.createParser(workspaceConfig).use { parser ->
             try {
-                return parser.readValueAs(WorkspaceConfig::class.java)
+                return parser.readValueAs(WorkspaceConfig::class.java).also { requireEnd(parser) }
             } catch (e: Throwable) {
                 throw wrapException(e, parser, configPath, workspaceConfig)
             }
@@ -602,7 +631,11 @@ object MaestroFlowParser {
 
     fun checkSyntax(maestroCode: String, flowPath: Path?) {
         MAPPER.createParser(maestroCode).use { parser ->
-            val node = parser.readValueAsTree<TreeNode>()
+            val node = try {
+                parser.readValueAsTree<TreeNode>()
+            } catch (e: JsonProcessingException) {
+                throw wrapException(e, parser, flowPath ?: Paths.get("/syntax-checker"), maestroCode)
+            }
             if (node.isArray) {
                 checkCommandListSyntax(maestroCode, flowPath)
             } else if (node.isObject && parser.nextToken() != null) {
@@ -631,6 +664,7 @@ object MaestroFlowParser {
                 MAPPER.readerFor(YamlFluentCommand::class.java)
                     .withAttribute(PARSE_CONTEXT_ATTR, ctx)
                     .readValue<YamlFluentCommand>(parser)
+                requireEnd(parser)
             } catch (e: Throwable) {
                 throw wrapException(e, parser, Paths.get("/syntax-checker"), command)
             }
@@ -674,7 +708,18 @@ object MaestroFlowParser {
             val command = reader.readValue<YamlFluentCommand>(parser)
             commands.add(command)
         }
+        requireEnd(parser)
         return commands
+    }
+
+    private fun requireEnd(parser: JsonParser) {
+        if (parser.nextToken() != null) {
+            throw ParseException(
+                location = parser.currentTokenLocation(),
+                title = "Unexpected YAML document",
+                errorMessage = "Remove the extra document separator or move the additional Flow to its own file.",
+            )
+        }
     }
 
     private fun parseConfig(parser: JsonParser, ctx: ParseContext): YamlConfig {

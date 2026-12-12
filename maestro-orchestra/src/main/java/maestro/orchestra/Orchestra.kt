@@ -1115,7 +1115,7 @@ class Orchestra(
     }
 
     private suspend fun repeatCommand(command: RepeatCommand, maestroCommand: MaestroCommand, config: MaestroConfig?): Boolean {
-        val maxRuns = command.times?.toDoubleOrNull()?.toInt() ?: Int.MAX_VALUE
+        val maxRuns = command.times?.let { executionCount("repeat.times", it) } ?: Int.MAX_VALUE
 
         var counter = 0
         var metadata = getMetadata(maestroCommand)
@@ -1155,7 +1155,8 @@ class Orchestra(
     }
 
     private suspend fun retryCommand(command: RetryCommand, config: MaestroConfig?): Boolean {
-        val maxRetries = (command.maxRetries?.toIntOrNull() ?: 1).coerceAtMost(MAX_RETRIES_ALLOWED)
+        val maxRetries = (command.maxRetries?.let { executionCount("retry.maxRetries", it) } ?: 1)
+            .coerceAtMost(MAX_RETRIES_ALLOWED)
         val invocationId = UUID.randomUUID().toString()
         val owner = executingCommands.last().context.executionSequence
         val parents = immutable(retryFrames)
