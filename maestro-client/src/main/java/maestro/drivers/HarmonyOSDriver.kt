@@ -15,6 +15,8 @@ import maestro.device.DeviceOrientation
 import maestro.device.Platform
 import maestro.harmonyos.driver.HarmonyOSBundleMetadata
 import maestro.harmonyos.driver.HarmonyOSCommandException
+import maestro.harmonyos.driver.HarmonyOSCommandInputs
+import maestro.harmonyos.driver.HarmonyOSCommandInputs.unsupported
 import maestro.harmonyos.driver.HarmonyOSDevice
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
 import maestro.harmonyos.driver.HarmonyOSFlowFaults
@@ -31,8 +33,6 @@ import okio.Sink
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.net.URI
-import java.net.URISyntaxException
 import java.time.Duration
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -273,20 +273,7 @@ class HarmonyOSDriver(
     }
 
     override fun pressKey(code: KeyCode) {
-        val key = when (code) {
-            KeyCode.BACK -> "Back"
-            KeyCode.HOME -> "Home"
-            KeyCode.POWER -> "Power"
-            // https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-input-kit/js-apis-keycode.md
-            KeyCode.ENTER -> "2054"
-            KeyCode.BACKSPACE -> "2055"
-            KeyCode.TAB -> "2049"
-            KeyCode.ESCAPE -> "2070"
-            KeyCode.VOLUME_UP -> "16"
-            KeyCode.VOLUME_DOWN -> "17"
-            else -> unsupported("pressKey ${code.description}")
-        }
-        input("keyEvent", key)
+        input("keyEvent", HarmonyOSCommandInputs.keyEvent(code))
     }
 
     override fun contentDescriptor(excludeKeyboardElements: Boolean): TreeNode {
@@ -450,12 +437,7 @@ class HarmonyOSDriver(
         requireOpen()
         if (permissions.isEmpty()) return
         requireIdentifier(appId, "Bundle name")
-        val permission = permissions.entries.singleOrNull()
-            ?: unsupported("changing multiple permissions at once")
-        if (!permission.key.matches(Regex("ohos\\.permission\\.[A-Z][A-Z0-9_]*")) ||
-            permission.value !in setOf("allow", "deny")) {
-            unsupported("permissions other than an explicit HarmonyOS permission with allow or deny")
-        }
+        val permission = HarmonyOSCommandInputs.permission(permissions)
         query { device.setAppPermission(appId, permission.key, permission.value == "allow", config.commandTimeout) }
     }
 
@@ -503,18 +485,7 @@ class HarmonyOSDriver(
     }
     override fun openLink(link: String, appId: String?, autoVerify: Boolean, browser: Boolean) {
         requireOpen()
-        if (autoVerify) unsupported("openLink autoVerify")
-        val uri = try { URI(link) } catch (_: URISyntaxException) {
-            throw IllegalArgumentException("openLink requires a valid absolute URI.")
-        }
-        require(uri.isAbsolute && link.length <= 4096 && link.none(Char::isISOControl)) {
-            "openLink requires a valid absolute URI of at most 4096 characters."
-        }
-        val web = uri.scheme.equals("http", true) || uri.scheme.equals("https", true)
-        require(!browser || web) { "openLink browser mode requires an HTTP or HTTPS URL." }
-        if (web) require(uri.host != null) { "openLink HTTP and HTTPS URLs require a host." }
-        val arguments = listOf("aa", "start") + (if (web) listOf("-A", "ohos.want.action.viewData") else emptyList()) +
-            listOf("-U", uri.toASCIIString())
+        val arguments = HarmonyOSCommandInputs.openLinkArguments(link, autoVerify, browser)
         lastDeviceInfo = null
         aa(arguments, "start ability successfully.")
     }
@@ -794,7 +765,4 @@ class HarmonyOSDriver(
     private fun checkInterrupted() {
         if (Thread.currentThread().isInterrupted) throw InterruptedException("HarmonyOS operation interrupted")
     }
-
-    private fun unsupported(operation: String): Nothing =
-        throw UnsupportedOperationException("HarmonyOS driver does not support $operation yet")
 }

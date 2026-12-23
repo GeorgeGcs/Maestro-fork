@@ -4,6 +4,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import maestro.orchestra.error.ValidationError
 import maestro.orchestra.error.formatForTerminal
+import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.Arguments
 import org.junit.jupiter.params.provider.MethodSource
@@ -36,15 +37,14 @@ internal class WorkspaceExecutionPlannerErrorsTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("provideTestCases")
-    fun test(testCaseName: String, originalPath: Path) {
-        val workspace = File("/tmp/WorkspaceExecutionPlannerErrorsTest_workspace").apply { deleteRecursively() }
-        originalPath.toFile().copyRecursively(workspace)
-        val path = workspace.toPath()
+    fun test(testCaseName: String, originalPath: Path, @TempDir temporary: Path) {
+        val path = temporary.resolve("fixture")
+        originalPath.toFile().copyRecursively(path.toFile())
 
         val workspacePath = path.resolve("workspace")
         val singleFlowFilePath = path.resolve("singleFlow.txt").takeIf { it.isRegularFile() }?.readText()
         val expectedErrorPath = path.resolve("error.txt")
-        val expectedError = expectedErrorPath.takeIf { it.isRegularFile() }?.readText()
+        val expectedError = expectedErrorPath.takeIf { it.isRegularFile() }?.readText()?.replace("\r\n", "\n")
         val includeTags = path.resolve("includeTags.txt").takeIf { it.isRegularFile() }?.readLines() ?: emptyList()
         val excludeTags = path.resolve("excludeTags.txt").takeIf { it.isRegularFile() }?.readLines() ?: emptyList()
         try {
@@ -64,7 +64,14 @@ internal class WorkspaceExecutionPlannerErrorsTest {
 
             // Snapshot the combined summary + detail — same text the CLI prints
             // and the same text the e###/error.txt fixtures assert against.
-            val actualError = e.formatForTerminal()
+            // Preserve the snapshot's stable root and every source line, column and caret.
+            // Restrict separator normalization to paths rooted in this particular fixture.
+            val fixturePath = Regex(Regex.escape(path.toString()) + """(?:[/\\][^\s:]+)*""")
+            val actualError = e.formatForTerminal().replace("\r\n", "\n")
+                .replace(path.toUri().toString(), "file://$SNAPSHOT_ROOT/")
+                .replace(fixturePath) { match ->
+                    SNAPSHOT_ROOT + match.value.removePrefix(path.toString()).replace(File.separatorChar, '/')
+                }
 
             if (System.getenv("GENERATE_ERRORS") == "true") {
                 originalPath.resolve("error.txt").writeText(actualError)
@@ -76,6 +83,7 @@ internal class WorkspaceExecutionPlannerErrorsTest {
     }
 
     companion object {
+        private const val SNAPSHOT_ROOT = "/tmp/WorkspaceExecutionPlannerErrorsTest_workspace"
 
         private val PROJECT_DIR = System.getenv("PROJECT_DIR")?.let { Paths.get(it).absolutePathString().trimEnd('/') } ?: throw RuntimeException("Enable to determine project directory")
 

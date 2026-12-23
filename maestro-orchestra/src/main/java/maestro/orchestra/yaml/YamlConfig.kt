@@ -50,8 +50,10 @@ data class YamlConfig(
         ext[key] = other
     }
 
-    fun toCommand(flowPath: Path, scope: FileAccessScope): MaestroCommand {
-        val context = ResolutionContext(flowPath = flowPath, appId = appId, scope = scope)
+    fun toCommand(flowPath: Path, scope: FileAccessScope): MaestroCommand =
+        toCommand(ResolutionContext(flowPath = flowPath, appId = appId, scope = scope))
+
+    internal fun toCommand(context: ResolutionContext): MaestroCommand {
         val config = MaestroConfig(
             appId = appId,  // maestro-cli uses url as appId for web flows
             name = name,

@@ -19,6 +19,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.UUID
@@ -392,6 +393,33 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
     }
 
     companion object {
+        /** Persist the offline rejection without re-reading a malformed, oversized or recursive
+         * input tree. No device was contacted or session acquired, so cleanup is complete. */
+        internal fun blockedBeforeDevice(
+            root: Path, runId: String?, attemptId: String?, attemptNo: Int, deviceId: String?,
+            input: Set<Path>, check: FlowCheckReport,
+            interactive: Boolean = System.getenv("MAESTRO_HARMONYOS_INTERACTIVE") == "1",
+        ) {
+            require(check.exitCode != 0) { "An offline rejection requires an error." }
+            val attempt = HarmonyOsAgentAttemptStore(root).register(
+                runId ?: UUID.randomUUID().toString(), attemptId ?: UUID.randomUUID().toString(), attemptNo,
+                null, deviceId ?: "unselected", "flow", jacksonObjectMapper().valueToTree(
+                    mapOf("paths" to input.map { it.toString() }.sorted(), "flowCheck" to check.document())
+                ),
+            )
+            val kind = when (check.firstErrorCode) {
+                "UNSUPPORTED_COMMAND", "UNSUPPORTED_WEB_FLOW" -> "unsupported"
+                "CHECK_ERROR" -> "internal"
+                else -> "invalid_input"
+            }
+            attempt.finishWithError(AgentError(kind, check.firstErrorCode, check.text()))
+            if (interactive) {
+                // A durable no-session result permits a retry but is never release evidence.
+                Files.writeString(root.toAbsolutePath().normalize().resolve("${attempt.attemptId}.not-started"),
+                    attempt.attemptId, Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
+            }
+        }
+
         private val READ_ONLY_COMMANDS = setOf("ApplyConfigurationCommand", "DefineVariablesCommand", "AssertConditionCommand",
             "AssertVisibleCommand", "AssertNotVisibleCommand", "AssertScreenshotCommand", "TakeScreenshotCommand", "WaitForAnimationToEndCommand")
 

@@ -1,13 +1,16 @@
 package maestro.orchestra.workspace
 
 import maestro.orchestra.MaestroCommand
+import maestro.orchestra.MaestroConfig
 import maestro.orchestra.WorkspaceConfig
+import maestro.orchestra.error.InvalidFlowFile
 import maestro.orchestra.error.ValidationError
 import maestro.orchestra.workspace.ExecutionOrderPlanner.getFlowsToRunInSequence
 import maestro.orchestra.yaml.YamlCommandReader
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.regex.PatternSyntaxException
 import kotlin.io.path.*
 import kotlin.streams.toList
 import maestro.utils.isRegularFile
@@ -16,11 +19,15 @@ object WorkspaceExecutionPlanner {
 
     private val logger = LoggerFactory.getLogger(WorkspaceExecutionPlanner::class.java)
 
+    /** A selection-only reader can supply names/tags without resolving external inputs before
+     * tag filtering. The normal execution path still performs all of its original validations. */
+    @JvmOverloads
     fun plan(
         input: Set<Path>,
         includeTags: List<String>,
         excludeTags: List<String>,
         config: Path?,
+        readSelectionConfig: ((Path) -> MaestroConfig?)? = null,
     ): ExecutionPlan {
         if (input.any { it.notExists() }) {
             throw ValidationError("""
@@ -29,7 +36,7 @@ object WorkspaceExecutionPlanner {
         }
 
         if (input.isRegularFile) {
-            validateFlowFile(input.first())
+            if (readSelectionConfig == null) validateFlowFile(input.first())
             val workspaceConfig = if (config != null) {
                 YamlCommandReader.readWorkspaceConfig(config.absolute())
             } else {
@@ -86,8 +93,18 @@ object WorkspaceExecutionPlanner {
             throw ValidationError(message)
         }
 
-        fun buildMatchers(patterns: List<String>) = patterns.flatMap { glob ->
-            directories.map { it.fileSystem.getPathMatcher(escapeSlashesForWindows("glob:${it.pathString}${it.fileSystem.separator}$glob")) }
+        // Preserve native planner exceptions for execution. Selection-only callers need the
+        // exact workspace file for a malformed glob or an impossible sequence.
+        fun invalidConfig(error: RuntimeException): Nothing {
+            if (readSelectionConfig == null || resolvedConfigPath == null) throw error
+            throw InvalidFlowFile(error.message ?: "Invalid workspace configuration.", resolvedConfigPath)
+        }
+        fun buildMatchers(patterns: List<String>) = try {
+            patterns.flatMap { glob ->
+                directories.map { it.fileSystem.getPathMatcher(escapeSlashesForWindows("glob:${it.pathString}${it.fileSystem.separator}$glob")) }
+            }
+        } catch (error: PatternSyntaxException) {
+            invalidConfig(error)
         }
 
         val positiveMatchers = buildMatchers(positiveGlobs)
@@ -118,8 +135,8 @@ object WorkspaceExecutionPlanner {
         // Filter flows based on tags
 
         val configPerFlowFile = unsortedFlowFiles.associateWith {
-            val commands = validateFlowFile(it)
-            YamlCommandReader.getConfig(commands)
+            if (readSelectionConfig != null) readSelectionConfig(it)
+            else YamlCommandReader.getConfig(validateFlowFile(it))
         }
 
         val allIncludeTags = includeTags + (workspaceConfig.includeTags?.toList() ?: emptyList())
@@ -152,12 +169,16 @@ object WorkspaceExecutionPlanner {
             (config?.name ?: parseFileName(it))
         }
         val flowsToRunInSequence = workspaceConfig.executionOrder?.flowsOrder?.let {
-            getFlowsToRunInSequence(pathsByName, it)
+            try {
+                getFlowsToRunInSequence(pathsByName, it)
+            } catch (error: IllegalStateException) {
+                invalidConfig(error)
+            }
         } ?: emptyList()
         var normalFlows = allFlows - flowsToRunInSequence.toSet()
 
         // validation of media files for add media command
-        allFlows.forEach {
+        if (readSelectionConfig == null) allFlows.forEach {
             val commands = YamlCommandReader
                 .readCommands(it)
                 .mapNotNull { maestroCommand -> maestroCommand.addMediaCommand }

@@ -51,6 +51,7 @@ import maestro.cli.runner.resultview.PlainTextResultView
 import maestro.cli.session.MaestroSessionManager
 import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.cli.harmonyos.HarmonyOsCliAgentReport
+import maestro.cli.harmonyos.HarmonyOsFlowCheck
 import maestro.cli.harmonyos.HarmonyOsInteractiveRun
 import maestro.cli.util.CiUtils
 import maestro.cli.util.isPortAvailable
@@ -267,7 +268,27 @@ class TestCommand : Callable<Int> {
     }
   
     override fun call(): Int {
-        val agentRoot = harmonyOsAgentOutput ?: return executeTests()
+        // Even read-only HDC discovery must follow the complete offline check. Keep the real
+        // execution planner's eager input validation for references deferred by inspection.
+        val checkedPlan = if (isHarmonyOs()) {
+            val input = flowFiles.map { it.toPath().toAbsolutePath() }.toSet()
+            val check = HarmonyOsFlowCheck.checkInputs(input, includeTags, excludeTags, configFile?.toPath())
+            var plan: ExecutionPlan? = null
+            if (check.exitCode == 0) check.guard(input.first()) { plan = executionPlan() }
+            if (check.exitCode != 0) {
+                harmonyOsAgentOutput?.let { root ->
+                    HarmonyOsCliAgentReport.blockedBeforeDevice(
+                        root.toPath(), harmonyOsRunId, harmonyOsAttemptId, harmonyOsAttemptNo,
+                        deviceId ?: parent?.deviceId, input, check,
+                    )
+                }
+                System.err.println(check.text())
+                return check.exitCode
+            }
+            if (check.deferred) System.err.println(check.text())
+            checkNotNull(plan)
+        } else null
+        val agentRoot = harmonyOsAgentOutput ?: return executeTests(checkedPlan)
         if (!isHarmonyOs()) throw CliError("--harmonyos-agent-output requires --platform harmonyos.")
         // Resolve an automatic target through read-only discovery before registration.
         // The registered input and every later session then name the same actual device.
@@ -300,7 +321,7 @@ class TestCommand : Callable<Int> {
             selectionFailure?.let { throw it }
             deviceId = selectedDevice
             if (continuous) throw CliError("Agent results require a finite test invocation; --continuous is not supported.")
-            executeTests().also { result ->
+            executeTests(checkedPlan).also { result ->
                 if (format == ReportFormat.JUNIT) output?.let { report.junit(it.toPath()) }
                 report.finish(result == 0)
             }
@@ -312,7 +333,14 @@ class TestCommand : Callable<Int> {
         }
     }
 
-    private fun executeTests(): Int {
+    private fun executionPlan(): ExecutionPlan = WorkspaceExecutionPlanner.plan(
+        input = flowFiles.map { it.toPath().toAbsolutePath() }.toSet(),
+        includeTags = includeTags,
+        excludeTags = excludeTags,
+        config = configFile?.toPath()?.toAbsolutePath(),
+    )
+
+    private fun executeTests(checkedPlan: ExecutionPlan?): Int {
         TestDebugReporter.install(
             debugOutputPathAsString = debugOutput,
             flattenDebugOutput = flattenDebugOutput,
@@ -338,12 +366,7 @@ class TestCommand : Callable<Int> {
         }
 
         val executionPlan = try {
-            WorkspaceExecutionPlanner.plan(
-                input = flowFiles.map { it.toPath().toAbsolutePath() }.toSet(),
-                includeTags = includeTags,
-                excludeTags = excludeTags,
-                config = configFile?.toPath()?.toAbsolutePath(),
-            )
+            checkedPlan ?: executionPlan()
         } catch (e: ValidationError) {
             throw CliError(e.message).also { it.initCause(e) }
         }

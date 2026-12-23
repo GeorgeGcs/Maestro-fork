@@ -30,6 +30,7 @@ import maestro.cli.command.CloudCommand
 import maestro.cli.command.DownloadSamplesCommand
 import maestro.cli.command.DriverCommand
 import maestro.cli.command.HarmonyOsBridgeCommand
+import maestro.cli.command.HarmonyOsCheckCommand
 import maestro.cli.command.HarmonyOsDevicePoolCommand
 import maestro.cli.command.HarmonyOsFlowInputsCommand
 import maestro.cli.command.HarmonyOsPrepareAppCommand
@@ -60,6 +61,7 @@ import picocli.AutoComplete.GenerateCompletion
 import picocli.CommandLine
 import picocli.CommandLine.Command
 import picocli.CommandLine.Option
+import java.io.PrintWriter
 import java.util.*
 import kotlin.system.exitProcess
 
@@ -85,6 +87,7 @@ import kotlin.system.exitProcess
         DriverCommand::class,
         McpCommand::class,
         HarmonyOsBridgeCommand::class,
+        HarmonyOsCheckCommand::class,
         HarmonyOsDevicePoolCommand::class,
         HarmonyOsFlowInputsCommand::class,
         HarmonyOsPrepareAppCommand::class,
@@ -132,12 +135,35 @@ private fun printVersion() {
     println(props["version"])
 }
 
+// A device name, env value or path can itself be "harmonyos-check". Let the CLI parser decide
+// which subcommand owns the invocation, including malformed options on the offline command.
+internal fun isOfflineFlowCheck(args: Array<String>): Boolean {
+    if ("harmonyos-check" !in args) return false
+    val cli = CommandLine(App()).setExpandAtFiles(false).setCaseInsensitiveEnumValuesAllowed(true)
+    return try {
+        cli.parseArgs(*args).subcommand()?.commandSpec()?.name() == "harmonyos-check"
+    } catch (error: CommandLine.ParameterException) {
+        error.commandLine.commandName == "harmonyos-check"
+    }
+}
+
 fun main(launcherArgs: Array<String>) {
-    val args = HarmonyOsWindowsArguments.restore(launcherArgs)
+    val args = HarmonyOsWindowsArguments.restore(launcherArgs) ?: run {
+        System.err.println("Cannot verify Windows command-line arguments. Quote each path or use a path supported by the system code page.")
+        exitProcess(2)
+    }
     // Must run before any other init: analytics notices, dependency banners, and
     // kotlin-logging's first-load message will otherwise land on the MCP JSON-RPC
     // channel and break the handshake for strict clients like Claude Desktop.
     if (args.firstOrNull() == "mcp") claimMcpStdout()
+    // An offline check must not initialize analytics, update checks, error reporting or
+    // device dependencies. Treat @-prefixed Flow names as paths, never argument files.
+    if (isOfflineFlowCheck(args)) {
+        HarmonyOsBridgeStdout.claim()
+        LogConfig.configure(logFileName = null, printToConsole = args.contains("--verbose"))
+        exitProcess(CommandLine(App()).setCaseInsensitiveEnumValuesAllowed(true).setExpandAtFiles(false)
+            .setOut(PrintWriter(HarmonyOsBridgeStdout.output, true, Charsets.UTF_8)).execute(*args))
+    }
     if (args.any { it in setOf("harmonyos-bridge", "harmonyos-device-pool", "harmonyos-prepare-app", "harmonyos-flow-inputs") }) {
         HarmonyOsBridgeStdout.claim()
     }

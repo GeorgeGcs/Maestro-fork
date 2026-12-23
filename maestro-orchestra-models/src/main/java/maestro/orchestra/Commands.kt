@@ -161,11 +161,12 @@ data class ScrollUntilVisibleCommand(
         return duration.toString()
     }
 
-    private fun String.timeoutToMillis(): String {
-        val millis = parseTimeoutMs(this, this@ScrollUntilVisibleCommand.description())
+    @JvmSynthetic
+    fun normalizedTimeout(value: String = timeout): String {
+        val millis = parseTimeoutMs(value, description())
         return if (millis < 0) {
             DEFAULT_TIMEOUT_IN_MILLIS
-        } else this
+        } else if ('_' in value) millis.toString() else value
     }
 
     override fun evaluateScripts(jsEngine: JsEngine): ScrollUntilVisibleCommand {
@@ -173,7 +174,7 @@ data class ScrollUntilVisibleCommand(
             originalSpeedValue = scrollDuration,
             selector = selector.evaluateScripts(jsEngine),
             scrollDuration = scrollDuration.evaluateScripts(jsEngine).speedToDuration(),
-            timeout = timeout.evaluateScripts(jsEngine).timeoutToMillis(),
+            timeout = normalizedTimeout(timeout.evaluateScripts(jsEngine)),
             label = label?.evaluateScripts(jsEngine)
         )
     }
@@ -1053,14 +1054,12 @@ data class WaitForAnimationToEndCommand(
             return description
         }
 
-    private fun String.timeoutToMillis(): String? {
-        return if (this.toLong() < 0) {
-            null
-        } else this
-    }
+    @JvmSynthetic
+    fun normalizedTimeout(value: String? = timeout): String? = value?.takeUnless { it.toLong() < 0 }
+
     override fun evaluateScripts(jsEngine: JsEngine): Command {
         return copy(
-            timeout = timeout?.evaluateScripts(jsEngine)?.timeoutToMillis()
+            timeout = normalizedTimeout(timeout?.evaluateScripts(jsEngine))
         )
     }
 }

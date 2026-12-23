@@ -14,13 +14,17 @@ import maestro.orchestra.ArtifactKind
 import maestro.orchestra.ArtifactManifest
 import maestro.orchestra.MaestroCommand
 import maestro.orchestra.Orchestra
+import maestro.orchestra.ScreenshotMatch
+import maestro.utils.TempFileHandler
 import okio.Buffer
 import okio.sink
 import org.slf4j.LoggerFactory
+import java.awt.image.BufferedImage
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import javax.imageio.ImageIO
 
 /**
  * Internal listener Orchestra always installs. Populates [FlowDebugOutput]
@@ -156,6 +160,32 @@ internal class ArtifactsGenerator(
             "${BundleLayout.SCREENSHOT_DIFF_DIR}/${StepArtifactNaming.stem(meta.sequenceNumber, meta.command)}-diff${BundleLayout.SCREENSHOT_EXTENSION}",
             sequenceNumber = meta.sequenceNumber,
         )
+    }
+
+    /** Archive the decoded comparison inputs, never a second device capture or a reread of the baseline. */
+    fun captureFailedComparison(expected: BufferedImage, actual: BufferedImage, result: ScreenshotMatch.Result): File? {
+        if (result is ScreenshotMatch.Result.Match) return null
+        val collector = collector ?: return null
+        val meta = currentCommandMetadata ?: return null
+        val stem = StepArtifactNaming.stem(meta.sequenceNumber, meta.command)
+        fun save(role: String, image: () -> BufferedImage): File? {
+            val name = "$stem-$role${BundleLayout.SCREENSHOT_EXTENSION}"
+            return try {
+                TempFileHandler().use { scratch ->
+                    val png = scratch.createTempFile("maestro-comparison-", ".png")
+                    check(ImageIO.write(image(), "png", png)) { "No PNG writer for $role" }
+                    collector.publishComparison(png.toPath(), name, meta.sequenceNumber)
+                }
+            } catch (e: Exception) {
+                logger.warn("Failed to save screenshot comparison $name", e)
+                null
+            }
+        }
+        save("expected") { expected }
+        save("actual") { actual }
+        return if (result is ScreenshotMatch.Result.Mismatch) {
+            save("diff") { ScreenshotMatch.differenceMask(expected, actual) }
+        } else null
     }
 
     override fun onCommandFinished(

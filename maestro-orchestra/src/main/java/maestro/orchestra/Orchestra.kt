@@ -84,6 +84,7 @@ import maestro.utils.Insight
 import maestro.utils.Insights
 import maestro.utils.MaestroTimer
 import maestro.utils.NoopInsights
+import maestro.utils.TempFileHandler
 import maestro.utils.StringUtils.toRegexSafe
 import okhttp3.OkHttpClient
 import okio.Buffer
@@ -843,17 +844,14 @@ class Orchestra(
         return false
     }
 
-    private fun normalizeScreenshotPath(path: String): String {
-        val imageExtensions = listOf(".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tiff", ".wbmp", ".heic", ".heif")
-        return if (imageExtensions.any { path.endsWith(it, ignoreCase = true) }) path else "$path.png"
-    }
-
     private suspend fun assertScreenshotCommand(command: AssertScreenshotCommand): Boolean {
-        val thresholdPercentage = command.thresholdPercentage.toDoubleOrNull()
+        val harmony = maestro.cachedDeviceInfo.platform == Platform.HARMONYOS
+        val required = if (harmony) "a finite number between 0 and 100" else "a number"
+        val thresholdPercentage = (if (harmony) screenshotThreshold(command.thresholdPercentage) else command.thresholdPercentage.toDoubleOrNull())
             ?: throw MaestroException.AssertionFailure(
-                message = "Invalid thresholdPercentage for assertScreenshot: \"${command.thresholdPercentage}\". Expected a number.",
+                message = "Invalid thresholdPercentage for assertScreenshot: \"${command.thresholdPercentage}\". Expected $required.",
                 hierarchyRoot = maestro.viewHierarchy().root,
-                debugMessage = "The assertScreenshot thresholdPercentage must resolve to a number (e.g. 95). " +
+                debugMessage = "The assertScreenshot thresholdPercentage must resolve to $required (e.g. 95). " +
                     "If you are using a variable, make sure it evaluates to a numeric value."
             )
 
@@ -880,15 +878,8 @@ class Orchestra(
                     "Create it at one of the searched locations above."
             )
 
-        expectedFile.parentFile?.mkdirs()
-
-        // Temp file is always PNG since maestro.takeScreenshot produces PNG
-        val actualScreenshotFile = File
-            .createTempFile("screenshot-${System.currentTimeMillis()}", ".png")
-            .also { it.deleteOnExit() }
-
         val cropOn = command.cropOn
-        if (cropOn != null) {
+        val cropBounds = if (cropOn != null) {
             val elementResult = findElement(cropOn, optional = command.optional)
             val bounds = elementResult.element.bounds
             if (bounds.width <= 0 || bounds.height <= 0) {
@@ -898,12 +889,14 @@ class Orchestra(
                     debugMessage = "The assertScreenshot command with cropOn requires an element with positive dimensions. The found element has bounds: x=${bounds.x}, y=${bounds.y}, width=${bounds.width}, height=${bounds.height}."
                 )
             }
-            maestro.takeScreenshot(actualScreenshotFile.sink(), false, bounds)
-        } else {
-            maestro.takeScreenshot(actualScreenshotFile.sink(), false)
-        }
+            bounds
+        } else null
 
-        val actualImage: BufferedImage = ImageIO.read(actualScreenshotFile)
+        val actualImage: BufferedImage = TempFileHandler().use { scratch ->
+            val file = scratch.createTempFile("screenshot-", ".png")
+            maestro.takeScreenshot(file.sink(), false, cropBounds)
+            ImageIO.read(file)
+        }
 
         val expectedImage: BufferedImage = ImageIO.read(expectedFile) ?: throw MaestroException.AssertionFailure(
             message = "Failed to read image file: ${expectedFile.absolutePath}. Unsupported image format or file could not be read.",
@@ -911,18 +904,21 @@ class Orchestra(
             debugMessage = "The assertScreenshot command requires a valid image file. Supported formats include PNG, JPEG, GIF, BMP, TIFF, and WBMP. The file at ${expectedFile.absolutePath} could not be read."
         )
 
-        // The reference is workspace input; the diff is run output, so it goes in the bundle,
-        // where the manifest lists it. With no bundle there is nowhere else, so beside the
-        // reference as before.
-        val bundledDiff = artifactsGenerator.allocateScreenshotDiff()
-        val diffFile = bundledDiff ?: expectedFile.resolveSibling("${expectedFile.nameWithoutExtension}_diff.png")
-        val diffLocation = if (bundledDiff != null) {
-            "${BundleLayout.SCREENSHOT_DIFF_DIR}/${diffFile.name} in this run's artifacts (${diffFile.absolutePath})"
+        val diffLocation: String?
+        val result = if (harmony) {
+            val comparison = ScreenshotMatch.evaluate(expectedImage, actualImage, thresholdPercentage)
+            diffLocation = artifactsGenerator.captureFailedComparison(expectedImage, actualImage, comparison)?.absolutePath
+            comparison
         } else {
-            diffFile.absolutePath
+            val bundledDiff = artifactsGenerator.allocateScreenshotDiff()
+            val diffFile = bundledDiff ?: expectedFile.resolveSibling("${expectedFile.nameWithoutExtension}_diff.png")
+            diffLocation = if (bundledDiff != null) {
+                "${BundleLayout.SCREENSHOT_DIFF_DIR}/${diffFile.name} in this run's artifacts (${diffFile.absolutePath})"
+            } else diffFile.absolutePath
+            ScreenshotMatch.compare(expectedImage, actualImage, thresholdPercentage, diffFile)
         }
 
-        when (val result = ScreenshotMatch.compare(expectedImage, actualImage, thresholdPercentage, diffFile)) {
+        when (result) {
             is ScreenshotMatch.Result.Match -> return false // Screenshots are non-interactive
             is ScreenshotMatch.Result.SizeMismatch -> throw MaestroException.AssertionFailure(
                 message = "Screenshot size mismatch: ${command.description()} - expected ${result.expectedWidth}x${result.expectedHeight}, actual ${result.actualWidth}x${result.actualHeight}. Screenshots must have the same dimensions to compare.",
@@ -932,7 +928,11 @@ class Orchestra(
             is ScreenshotMatch.Result.Mismatch -> throw MaestroException.AssertionFailure(
                 message = "Comparison error: ${command.description()} - threshold not met, current: ${result.matchPercent}%",
                 hierarchyRoot = maestro.viewHierarchy().root,
-                debugMessage = "Screenshot comparison failed. Check the diff image at $diffLocation to see the differences. Adjust the thresholdPercentage if the differences are acceptable."
+                debugMessage = when {
+                    diffLocation == null -> "Screenshot comparison failed. No diff image was saved."
+                    harmony -> "Screenshot comparison failed. White pixels in $diffLocation exceed the pixel tolerance."
+                    else -> "Screenshot comparison failed. Check the diff image at $diffLocation to see the differences. Adjust the thresholdPercentage if the differences are acceptable."
+                }
             )
         }
     }
@@ -1327,27 +1327,7 @@ class Orchestra(
         }
 
         condition.scriptCondition?.let { value ->
-            // Note that script should have been already evaluated by this point
-
-            if (value.isBlank()) {
-                return false
-            }
-
-            if (value.equals("false", ignoreCase = true)) {
-                return false
-            }
-
-            if (value == "undefined") {
-                return false
-            }
-
-            if (value == "null") {
-                return false
-            }
-
-            if (value.toDoubleOrNull() == 0.0) {
-                return false
-            }
+            if (!isTruthyConditionValue(value)) return false
         }
 
         condition.visible?.let {

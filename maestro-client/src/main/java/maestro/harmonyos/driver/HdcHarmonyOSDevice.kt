@@ -190,22 +190,7 @@ class HdcHarmonyOSDevice(
 
     override fun addMedia(files: List<Path>, timeout: Duration) {
         if (files.isEmpty()) return
-        require(files.size <= 32) { "addMedia supports at most 32 files per command." }
-        val supported = setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "mp4", "mov")
-        val candidates = files.map { source ->
-            val name = source.fileName?.toString().orEmpty()
-            require(name.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,180}")) &&
-                name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) in supported) {
-                "addMedia requires a supported image/video file with a simple filename."
-            }
-            require(Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) { "addMedia requires an existing local file." }
-            source.toAbsolutePath().normalize() to Files.size(source)
-        }
-        require(candidates.all { (_, size) -> size in 1..(128L * 1024 * 1024) } &&
-            candidates.sumOf { it.second } <= 128L * 1024 * 1024) { "addMedia input must be nonempty and total at most 128 MiB." }
-        require(candidates.map { it.first.fileName.toString().lowercase(java.util.Locale.ROOT) }.distinct().size == candidates.size) {
-            "addMedia filenames must be distinct."
-        }
+        val candidates = HarmonyOSCommandInputs.mediaCandidates(files)
         val deadline = System.nanoTime() + timeout.toNanos()
         fun budget() = remainingBudget(deadline, timeout)
         val root = execute(listOf("sh", "-c", "ls -d /mnt/data/[0-9]*/media_fuse/Photo"), budget())

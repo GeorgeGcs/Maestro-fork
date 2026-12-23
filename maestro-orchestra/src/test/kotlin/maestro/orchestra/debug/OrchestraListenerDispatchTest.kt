@@ -8,11 +8,14 @@ import io.mockk.mockk
 import io.mockk.verify
 import io.mockk.coVerify
 import kotlinx.coroutines.runBlocking
+import maestro.Bounds
 import maestro.DeviceInfo
+import maestro.FindElementResult
 import maestro.KeyCode
 import maestro.Maestro
 import maestro.MaestroException
 import maestro.TreeNode
+import maestro.UiElement
 import maestro.ViewHierarchy
 import maestro.device.Platform
 import maestro.device.DeviceArtifactFiles
@@ -21,6 +24,7 @@ import maestro.harmonyos.driver.HarmonyOSFlowFault
 import maestro.harmonyos.driver.HarmonyOSFlowFaults
 import maestro.js.JsEngine
 import maestro.orchestra.ApplyConfigurationCommand
+import maestro.orchestra.ArtifactKind
 import maestro.orchestra.AssertConditionCommand
 import maestro.orchestra.AssertScreenshotCommand
 import maestro.orchestra.Condition
@@ -37,6 +41,7 @@ import maestro.orchestra.PressKeyCommand
 import maestro.orchestra.RepeatCommand
 import maestro.orchestra.RetryCommand
 import maestro.orchestra.RunFlowCommand
+import maestro.orchestra.ScreenshotMatch
 import maestro.orchestra.StartRecordingCommand
 import maestro.orchestra.StopRecordingCommand
 import maestro.orchestra.TakeScreenshotCommand
@@ -63,10 +68,11 @@ class OrchestraListenerDispatchTest {
     private fun mockMaestro(
         pressKeyThrows: Throwable? = null,
         openLinkThrows: Throwable? = null,
+        platform: Platform = Platform.ANDROID,
     ): Maestro = mockk(relaxed = true) {
         coEvery { viewHierarchy(any()) } returns ViewHierarchy(TreeNode(attributes = mutableMapOf()))
         coEvery { cachedDeviceInfo } returns DeviceInfo(
-            platform = Platform.ANDROID,
+            platform = platform,
             widthPixels = 100,
             heightPixels = 200,
             widthGrid = 100,
@@ -610,6 +616,187 @@ class OrchestraListenerDispatchTest {
             .readTree(tempDir.resolve(BundleLayout.COMMANDS_JSON).toFile())
             .findValues("artifacts").flatten().map { it["path"].asText() }
         assertThat(recordedPaths).containsExactly("${BundleLayout.TAKE_SCREENSHOT_DIR}/home.png")
+    }
+
+    private fun harmonyScreenshots(image: ByteArray = png(80)) = mockMaestro(platform = Platform.HARMONYOS).also { maestro ->
+        coEvery { maestro.takeScreenshot(any<Sink>(), any(), any()) } answers {
+            firstArg<Sink>().buffer().use { it.write(image) }
+        }
+    }
+
+    private fun screenshotCheck(path: String = "home", threshold: String = "100", crop: ElementSelector? = null) =
+        MaestroCommand(assertScreenshotCommand = AssertScreenshotCommand(path, threshold, cropOn = crop, flowPath = tempDir))
+
+    private fun comparisonFiles(step: CommandDebugMetadata): List<CommandArtifact> =
+        step.artifacts.filter { it.type == ArtifactKind.SCREENSHOT_DIFF }
+
+    @Test
+    fun `HarmonyOS stores the compared crop and decoded JPEG as PNG separate from the later failure shot`() {
+        val reference = tempDir.resolve("home.jpg").toFile()
+        check(ImageIO.write(ImageIO.read(png(0).inputStream()), "jpeg", reference))
+        val original = reference.readBytes()
+        val maestro = harmonyScreenshots(png(40))
+        val bounds = Bounds(10, 20, 200, 200)
+        val node = TreeNode()
+        coEvery { maestro.findElementWithTimeout(any(), any(), null) } returns
+            FindElementResult(UiElement(node, bounds), ViewHierarchy(node))
+        coEvery { maestro.takeScreenshot(any<Sink>(), false, bounds) } answers {
+            firstArg<Sink>().buffer().use { it.write(png(80)) }
+        }
+        val orchestra = Orchestra(maestro, artifactsDir = tempDir, captureStepEvidence = true,
+            onCommandFailed = { _, _, _ -> Orchestra.ErrorResolution.FAIL })
+        val command = screenshotCheck("home.jpg", crop = ElementSelector(textRegex = "chart"))
+        val result = runBlocking { orchestra.runFlow(listOf(command)) }
+        assertThat(result.success).isFalse()
+        coVerify(exactly = 1) { maestro.takeScreenshot(any<Sink>(), false, bounds) }
+        val step = result.debugOutput.executedSteps.single()
+        val group = comparisonFiles(step)
+        assertThat(group.map { it.phase }).containsExactly("failure", "failure", "failure")
+        val stem = StepArtifactNaming.stem(step.sequenceNumber, command)
+        assertThat(group.map { it.path }).containsExactlyElementsIn(
+            listOf("expected", "actual", "diff").map { "assert-screenshot/$stem-$it.png" },
+        )
+        val entry = result.artifactManifest.entries.single { it.kind == ArtifactKind.SCREENSHOT_DIFF }
+        assertThat(entry.count).isEqualTo(3)
+        fun read(role: String): BufferedImage {
+            val file = tempDir.resolve(group.single { it.path.endsWith("-$role.png") }.path).toFile()
+            assertThat(file.readBytes().take(8)).isEqualTo(png(0).take(8))
+            return ImageIO.read(file)
+        }
+        assertThat(read("expected").getRGB(60, 20)).isEqualTo(ImageIO.read(reference).getRGB(60, 20))
+        assertThat(read("actual").getRGB(60, 20)).isEqualTo(Color.BLACK.rgb)
+        assertThat(read("diff").getRGB(60, 20)).isEqualTo(Color.WHITE.rgb)
+        val failure = step.artifacts.single { it.type == ArtifactKind.SCREENSHOT && it.phase == "failure" }
+        assertThat(ImageIO.read(tempDir.resolve(failure.path).toFile()).getRGB(60, 20)).isEqualTo(Color.WHITE.rgb)
+        assertThat(reference.readBytes()).isEqualTo(original)
+    }
+
+    @Test
+    fun `HarmonyOS highlights one out-of-tolerance pixel even when rectangles produce no diff`() {
+        val reference = tempDir.resolve("home.png").toFile().apply { writeBytes(png(0)) }
+        val actual = ImageIO.read(reference).apply {
+            setRGB(5, 5, Color.BLACK.rgb)
+            setRGB(6, 6, Color(250, 250, 250).rgb)
+        }
+        val bytes = ByteArrayOutputStream().also { ImageIO.write(actual, "png", it) }.toByteArray()
+        val legacy = tempDir.resolve("rectangles.png").toFile()
+        val mismatch = ScreenshotMatch.compare(ImageIO.read(reference), actual, 100.0, legacy)
+        assertThat(mismatch).isInstanceOf(ScreenshotMatch.Result.Mismatch::class.java)
+        assertThat(legacy.exists()).isFalse()
+        val orchestra = Orchestra(harmonyScreenshots(bytes), artifactsDir = tempDir)
+        val failure = assertThrows<MaestroException.AssertionFailure> {
+            runBlocking { orchestra.runFlow(listOf(screenshotCheck())) }
+        }
+        val file = tempDir.resolve("assert-screenshot/step-001-assertScreenshot-diff.png").toFile()
+        assertThat(failure.debugMessage).contains(file.absolutePath)
+        val mask = ImageIO.read(file)
+        assertThat(mask.getRGB(5, 5)).isEqualTo(Color.WHITE.rgb)
+        assertThat(mask.getRGB(6, 6)).isEqualTo(Color.BLACK.rgb)
+        assertThat(mask.getRGB(0, 0, mask.width, mask.height, null, 0, mask.width).count { it == Color.WHITE.rgb }).isEqualTo(1)
+    }
+
+    @Test
+    fun `HarmonyOS size mismatch archives native dimensions without a fabricated diff`() {
+        val reference = tempDir.resolve("home.png").toFile()
+        javaClass.getResourceAsStream("/AssertScreenshotMatchTest/expected.png")!!.use { reference.writeBytes(it.readBytes()) }
+        val orchestra = Orchestra(harmonyScreenshots(), artifactsDir = tempDir,
+            onCommandFailed = { _, _, _ -> Orchestra.ErrorResolution.FAIL })
+        val result = runBlocking { orchestra.runFlow(listOf(screenshotCheck())) }
+        assertThat(result.terminalFailure?.message).contains("Screenshot size mismatch")
+        val files = comparisonFiles(result.debugOutput.executedSteps.single())
+        val stem = "assert-screenshot/step-001-assertScreenshot"
+        assertThat(files.map { it.path }).containsExactly("$stem-expected.png", "$stem-actual.png")
+        assertThat(ImageIO.read(tempDir.resolve("$stem-expected.png").toFile()).width).isEqualTo(ImageIO.read(reference).width)
+        assertThat(ImageIO.read(tempDir.resolve("$stem-actual.png").toFile()).width).isEqualTo(200)
+        assertThat(tempDir.resolve("$stem-diff.png").toFile().exists()).isFalse()
+    }
+
+    @Test
+    fun `HarmonyOS same-name references and repeated failed attempts own separate comparison files`() {
+        for (folder in listOf("one", "two")) {
+            tempDir.resolve(folder).toFile().mkdirs()
+            tempDir.resolve("$folder/home.png").toFile().writeBytes(png(0))
+        }
+        val retry = MaestroCommand(retryCommand = RetryCommand(
+            maxRetries = "1", commands = listOf(screenshotCheck("two/home")), config = null,
+        ))
+        val orchestra = Orchestra(harmonyScreenshots(), artifactsDir = tempDir, onCommandFailed = { _, command, _ ->
+            if (command.assertScreenshotCommand?.path == "one/home") Orchestra.ErrorResolution.CONTINUE
+            else Orchestra.ErrorResolution.FAIL // propagate the nested failure to the retry block
+        })
+        val result = runBlocking { orchestra.runFlow(listOf(screenshotCheck("one/home"), retry)) }
+        val steps = result.debugOutput.executedSteps
+        assertThat(steps).hasSize(4)
+        assertThat(comparisonFiles(steps[1])).isEmpty()
+        for (index in listOf(0, 2, 3)) {
+            val files = comparisonFiles(steps[index])
+            assertThat(files.map { it.path }).containsExactlyElementsIn(listOf("expected", "actual", "diff").map {
+                "assert-screenshot/step-00${index + 1}-assertScreenshot-$it.png"
+            })
+        }
+        assertThat(result.artifactManifest.entries.single { it.kind == ArtifactKind.SCREENSHOT_DIFF }.count).isEqualTo(9)
+    }
+
+    @Test
+    fun `HarmonyOS passing assertions at both threshold boundaries leave no comparison artifacts`() {
+        tempDir.resolve("home.png").toFile().writeBytes(png(0))
+        tempDir.resolve("exact.png").toFile().writeBytes(png(80))
+        val orchestra = Orchestra(harmonyScreenshots(), artifactsDir = tempDir)
+        val result = runBlocking { orchestra.runFlow(listOf(screenshotCheck("home", "0"), screenshotCheck("exact", "100"))) }
+        assertThat(result.success).isTrue()
+        assertThat(result.artifactManifest.entries.map { it.kind }).doesNotContain(ArtifactKind.SCREENSHOT_DIFF)
+        assertThat(tempDir.resolve(BundleLayout.SCREENSHOT_DIFF_DIR).toFile().exists()).isFalse()
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["NaN", "Infinity", "-Infinity", "-1", "100.001", "1e999", "\${101}"])
+    fun `HarmonyOS rejects invalid runtime thresholds before comparing`(threshold: String) {
+        val maestro = harmonyScreenshots()
+        val failure = assertThrows<MaestroException.AssertionFailure> {
+            runBlocking { Orchestra(maestro).runFlow(listOf(screenshotCheck(threshold = threshold))) }
+        }
+        assertThat(failure.message).contains("Invalid thresholdPercentage")
+        coVerify(exactly = 0) { maestro.takeScreenshot(any<Sink>(), any(), any()) }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["no-bundle", "blocked-folder", "existing-file"])
+    fun `HarmonyOS evidence failure preserves the assertion and never overwrites an input`(scenario: String) {
+        val reference = tempDir.resolve("home.png").toFile().apply { writeBytes(png(0)) }
+        val folder = tempDir.resolve(BundleLayout.SCREENSHOT_DIFF_DIR).toFile()
+        val diff = folder.resolve("step-001-assertScreenshot-diff.png")
+        if (scenario == "blocked-folder") folder.writeText("protected")
+        if (scenario == "existing-file") { folder.mkdirs(); diff.writeText("protected") }
+        val orchestra = Orchestra(harmonyScreenshots(), artifactsDir = tempDir.takeUnless { scenario == "no-bundle" })
+        val failure = assertThrows<MaestroException.AssertionFailure> {
+            runBlocking { orchestra.runFlow(listOf(screenshotCheck())) }
+        }
+        assertThat(failure.message).contains("threshold not met")
+        assertThat(failure.debugMessage).contains("No diff image was saved")
+        assertThat(tempDir.resolve("home_diff.png").toFile().exists()).isFalse()
+        assertThat(reference.readBytes()).isEqualTo(png(0))
+        if (scenario == "blocked-folder") assertThat(folder.readText()).isEqualTo("protected")
+        if (scenario == "existing-file") {
+            assertThat(diff.readText()).isEqualTo("protected")
+            val recorded = jacksonObjectMapper().readTree(tempDir.resolve(BundleLayout.COMMANDS_JSON).toFile())
+                .findValues("artifacts").flatten().map { it["path"].asText() }
+            assertThat(recorded).doesNotContain("assert-screenshot/${diff.name}")
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun `HarmonyOS comparison never follows a symlinked artifact folder`() {
+        val outside = tempDir.resolve("outside").toFile().apply { mkdirs() }
+        val bundle = tempDir.resolve("bundle").toFile().apply { mkdirs() }
+        java.nio.file.Files.createSymbolicLink(bundle.resolve(BundleLayout.SCREENSHOT_DIFF_DIR).toPath(), outside.toPath())
+        tempDir.resolve("home.png").toFile().writeBytes(png(0))
+        val orchestra = Orchestra(harmonyScreenshots(), artifactsDir = bundle.toPath(),
+            onCommandFailed = { _, _, _ -> Orchestra.ErrorResolution.FAIL })
+        val result = runBlocking { orchestra.runFlow(listOf(screenshotCheck())) }
+        assertThat(result.terminalFailure?.message).contains("threshold not met")
+        assertThat(comparisonFiles(result.debugOutput.executedSteps.single())).isEmpty()
+        assertThat(outside.list()).isEmpty()
     }
 
     @Test

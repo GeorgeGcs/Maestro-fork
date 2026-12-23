@@ -7,7 +7,9 @@ import maestro.orchestra.ArtifactKind
 import maestro.orchestra.ArtifactManifest
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
 import java.nio.file.Path
 
 /**
@@ -66,6 +68,25 @@ internal class ArtifactCollector(artifactsDir: Path) {
         file.parentFile?.mkdirs()
         records += Record(kind, format, safePath, metadata, sequenceNumber)
         return file
+    }
+
+    /** Unlike allocate(), a collision must never associate someone else's PNG with this assertion. */
+    fun publishComparison(png: Path, name: String, sequenceNumber: Int): File {
+        val kind = ArtifactKind.SCREENSHOT_DIFF
+        val collection = collectionKinds.getValue(kind)
+        val folder = artifactsDir.resolve(collection.dir)
+        val relative = confinedTo(artifactsDir, "${collection.dir}/$name")
+        val target = artifactsDir.resolve(relative)
+        require(target.parent == folder)
+        Files.createDirectories(folder)
+        check(Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS) && folder.toRealPath() == folder) {
+            "Invalid screenshot comparison folder"
+        }
+        // Files.copy without REPLACE_EXISTING fails if a competing writer has already claimed this name.
+        Files.copy(png, target)
+        check(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(png, target) == -1L)
+        records += Record(kind, collection.format, relative, mapOf("phase" to "failure"), sequenceNumber)
+        return target.toFile()
     }
 
     /**

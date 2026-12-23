@@ -43,6 +43,26 @@ internal object ScreenshotMatch {
         diffFile: File,
         pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
     ): Result {
+        val result = evaluate(expected, actual, thresholdPercentage, pixelToleranceLevel)
+        if (result !is Result.Mismatch) return result
+
+        // Non-HarmonyOS callers keep the original rectangles-overlay renderer.
+        ImageComparison(expected, actual, diffFile).apply {
+            allowingPercentOfDifferentPixels = 100.0 - thresholdPercentage
+            this.pixelToleranceLevel = pixelToleranceLevel
+            rectangleLineWidth = 10
+            minimalRectangleSize = 40
+        }.compareImages()
+        return result
+    }
+
+    /** Decide the assertion without allocating any output files. */
+    fun evaluate(
+        expected: BufferedImage,
+        actual: BufferedImage,
+        thresholdPercentage: Double,
+        pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
+    ): Result {
         if (expected.width != actual.width || expected.height != actual.height) {
             return Result.SizeMismatch(
                 expectedWidth = expected.width,
@@ -53,21 +73,7 @@ internal object ScreenshotMatch {
         }
 
         val matchPct = matchPercentage(expected, actual, pixelToleranceLevel)
-        if (matchPct >= thresholdPercentage) {
-            return Result.Match(matchPct)
-        }
-
-        // Use ImageComparison purely as a diff renderer. We've already decided this is a
-        // mismatch above; passing `100 - thresholdPercentage` keeps the library's internal
-        // gate consistent with our decision so it produces and writes the rectangles overlay.
-        ImageComparison(expected, actual, diffFile).apply {
-            allowingPercentOfDifferentPixels = 100.0 - thresholdPercentage
-            this.pixelToleranceLevel = pixelToleranceLevel
-            rectangleLineWidth = 10
-            minimalRectangleSize = 40
-        }.compareImages()
-
-        return Result.Mismatch(matchPct)
+        return if (matchPct >= thresholdPercentage) Result.Match(matchPct) else Result.Mismatch(matchPct)
     }
 
     /**
@@ -90,24 +96,41 @@ internal object ScreenshotMatch {
         val totalPixels = width.toLong() * height.toLong()
         if (totalPixels == 0L) return 100.0
 
-        val differenceConstant = (pixelToleranceLevel * sqrt(255.0 * 255.0 * 3)).pow(2)
         var differing = 0L
-        for (y in 0 until height) {
-            for (x in 0 until width) {
+        forEachDifference(expected, actual, pixelToleranceLevel) { _, _ -> differing++ }
+        return 100.0 - (differing.toDouble() / totalPixels) * 100.0
+    }
+
+    /** White marks exactly the pixels counted against the threshold, even a single isolated change. */
+    fun differenceMask(expected: BufferedImage, actual: BufferedImage): BufferedImage {
+        require(expected.width == actual.width && expected.height == actual.height)
+        val mask = BufferedImage(expected.width, expected.height, BufferedImage.TYPE_BYTE_BINARY)
+        forEachDifference(expected, actual, DEFAULT_PIXEL_TOLERANCE) { x, y -> mask.raster.setSample(x, y, 0, 1) }
+        return mask
+    }
+
+    private inline fun forEachDifference(
+        expected: BufferedImage,
+        actual: BufferedImage,
+        pixelToleranceLevel: Double,
+        differing: (Int, Int) -> Unit,
+    ) {
+        val differenceConstant = (pixelToleranceLevel * sqrt(255.0 * 255.0 * 3)).pow(2)
+        for (y in 0 until expected.height) {
+            for (x in 0 until expected.width) {
                 val e = expected.getRGB(x, y)
                 val a = actual.getRGB(x, y)
                 if (e == a) continue
                 if (pixelToleranceLevel == 0.0) {
-                    differing++
+                    differing(x, y)
                     continue
                 }
                 val dr = ((a shr 16) and 0xff) - ((e shr 16) and 0xff)
                 val dg = ((a shr 8) and 0xff) - ((e shr 8) and 0xff)
                 val db = (a and 0xff) - (e and 0xff)
                 val sqDist = (dr * dr + dg * dg + db * db).toDouble()
-                if (sqDist > differenceConstant) differing++
+                if (sqDist > differenceConstant) differing(x, y)
             }
         }
-        return 100.0 - (differing.toDouble() / totalPixels) * 100.0
     }
 }

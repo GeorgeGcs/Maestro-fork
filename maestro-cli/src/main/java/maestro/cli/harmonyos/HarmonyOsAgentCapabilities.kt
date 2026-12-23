@@ -274,12 +274,21 @@ internal class HarmonyOsAgentCapabilities(
             Command("pressKey", "supported"), Command("assertVisible", "supported", recorder = true),
             Command("assertNotVisible", "supported"), Command("extendedWaitUntil", "supported"),
             Command("takeScreenshot", "supported", recorder = true, screen = false),
+            Command("assertScreenshot", "supported", screen = false),
             Command("startRecording", "experimental", recording = true), Command("stopRecording", "experimental", recording = true),
             Command("clearState", "experimental", screen = false, application = true),
             Command("hideKeyboard", "supported", application = true),
             Command("openLink", "supported"), Command("addMedia", "experimental", screen = false),
             Command("setLocation", "unsupported"), Command("setOrientation", "experimental"),
             Command("setPermissions", "experimental", screen = false, application = true), Command("installApp", "unsupported"),
+            Command("clearKeychain", "unsupported"), Command("travel", "unsupported"),
+            Command("setAirplaneMode", "unsupported"), Command("toggleAirplaneMode", "unsupported"),
+            Command("setDarkMode", "unsupported"), Command("toggleDarkMode", "unsupported"),
+            Command("assertDarkMode", "unsupported"), Command("assertLightMode", "unsupported"),
         )
+
+        // Maestro also has host-only commands and aliases. Absence from this list does not
+        // establish lack of support. Keep offline inspection independent of the HDC probe.
+        val unsupportedCommands = commands.filter { it.implementation == "unsupported" }.mapTo(mutableSetOf()) { it.name }
     }
 }

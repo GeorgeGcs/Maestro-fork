@@ -69,7 +69,7 @@ private const val PARSE_CONTEXT_ATTR = "maestroParseContext"
 // Per-parse cache so per-command provenance is O(1) instead of re-tokenizing
 // the full YAML for every command. Offsets reference [source] verbatim — no
 // normalization — so SourceInfo offsets stay aligned with whatever was on disk.
-private class ParseContext(val source: String, val path: String?) {
+private class ParseContext(val source: String, val path: String?, var remainingCommands: Int = Int.MAX_VALUE) {
     val lines: List<String> = source.lines()
     private val lineStarts: IntArray = computeLineStarts(source)
 
@@ -205,6 +205,7 @@ private fun SourceInfo.asJsonLocation(): JsonLocation =
     JsonLocation(path, startOffset.toLong(), startLine, startColumn)
 
 private fun wrapException(error: Throwable, parser: JsonParser, contentPath: Path, content: String): Exception {
+    findException<FlowCommandLimitExceeded>(error)?.let { return it }
     findException<FlowParseException>(error)?.let { return it }
     findException<JsonParseException>(error)?.takeIf { it.originalMessage.startsWith("Duplicate field") }?.let { e ->
         return FlowParseException(
@@ -364,7 +365,10 @@ private fun String.levenshtein(other: String): Int {
 }
 
 private fun String.findSimilar(others: Iterable<String>, threshold: Int) =
-    others.sortedBy { levenshtein(it) }.takeWhile { it.levenshtein(this) <= threshold }
+    // Length difference is a lower bound on edit distance. Avoid a huge edit matrix
+    // for an invalid scalar pasted where a command name should have been.
+    others.filter { kotlin.math.abs(length - it.length) <= threshold }
+        .sortedBy { levenshtein(it) }.takeWhile { it.levenshtein(this) <= threshold }
 
 private object YamlCommandDeserializer : JsonDeserializer<YamlFluentCommand>() {
 
@@ -372,6 +376,7 @@ private object YamlCommandDeserializer : JsonDeserializer<YamlFluentCommand>() {
         val parseCtx = requireNotNull(ctxt.getAttribute(PARSE_CONTEXT_ATTR) as? ParseContext) {
             "YamlFluentCommand must be read via an ObjectReader with $PARSE_CONTEXT_ATTR set"
         }
+        if (parseCtx.remainingCommands-- <= 0) throw FlowCommandLimitExceeded(parseCtx.path)
         return when (p.currentToken) {
             JsonToken.VALUE_STRING -> parseStringCommand(p, parseCtx)
             JsonToken.START_OBJECT -> parseObjectCommand(p, ctxt, parseCtx)
@@ -540,6 +545,8 @@ class FlowParseException(
     )
 }
 
+class FlowCommandLimitExceeded(val path: String?) : RuntimeException("Too many commands in the Flow.")
+
 object MaestroFlowParser {
 
     private val MAPPER = ObjectMapper(YAMLFactory().apply {
@@ -552,17 +559,29 @@ object MaestroFlowParser {
         })
     }
 
-    fun parseFlow(flowPath: Path, flow: String, scope: FileAccessScope): List<MaestroCommand> {
+    fun parseFlow(flowPath: Path, flow: String, scope: FileAccessScope): List<MaestroCommand> =
+        parseFlow(flowPath, flow, scope, resolveFiles = true)
+
+    /** Parse one complete document with the normal command mappings. The result is for inspection
+     * only. External commands keep their source descriptions and raw paths, without reading files. */
+    fun parseForInspection(flowPath: Path, flow: String, maxCommands: Int): List<MaestroCommand> =
+        parseFlow(flowPath, flow, FileAccessScope.everything, resolveFiles = false, maxCommands)
+
+    private fun parseFlow(
+        flowPath: Path, flow: String, scope: FileAccessScope, resolveFiles: Boolean,
+        maxCommands: Int = Int.MAX_VALUE,
+    ): List<MaestroCommand> {
         val ctx = parseContextFor(flow, flowPath)
+        ctx.remainingCommands = maxCommands
         MAPPER.createParser(flow).use { parser ->
             try {
                 val config = parseConfig(parser, ctx)
-                val resolution = ResolutionContext(flowPath = flowPath, appId = config.appId, scope = scope)
+                val resolution = ResolutionContext(flowPath, config.appId, scope, resolveFiles)
                 val commands = parseCommands(parser, ctx)
                 val maestroCommands = commands
                     .flatMap { it.toCommands(resolution) }
                     .withEnv(config.env)
-                return listOfNotNull(config.toCommand(flowPath, scope), *maestroCommands.toTypedArray())
+                return listOfNotNull(config.toCommand(resolution), *maestroCommands.toTypedArray())
             } catch (e: Throwable) {
                 throw wrapException(e, parser, flowPath, flow)
             }

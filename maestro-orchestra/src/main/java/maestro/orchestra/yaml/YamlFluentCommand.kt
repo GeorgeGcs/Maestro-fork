@@ -410,14 +410,14 @@ data class YamlFluentCommand(
                 )
             )
             runScript != null -> {
-                val scriptPath = resolvePath(context, runScript.file)
+                val scriptPath = if (context.resolveFiles) resolvePath(context, runScript.file) else null
                 listOf(
                     MaestroCommand(
                         RunScriptCommand(
-                            script = scriptPath.readText(),
+                            script = scriptPath?.readText().orEmpty(),
                             env = runScript.env,
                             sourceDescription = runScript.file,
-                            scriptDir = scriptPath.parent?.toString(),
+                            scriptDir = scriptPath?.parent?.toString(),
                             condition = runScript.`when`?.toCondition(),
                             label = runScript.label,
                             optional = runScript.optional,
@@ -540,6 +540,9 @@ data class YamlFluentCommand(
             throw SyntaxError("Invalid addMedia command: media files cannot be empty")
         }
 
+        if (!context.resolveFiles) {
+            return AddMediaCommand(addMedia.files.filterNotNull(), addMedia.label, addMedia.optional)
+        }
         val mediaPaths = addMedia.files.filterNotNull().map {
             val resolvedPath = context.scope.resolve(context.flowPath.anchorDir(), it)
             if (!resolvedPath.exists()) {
@@ -565,9 +568,9 @@ data class YamlFluentCommand(
                 it.toCommands(context)
                     .withEnv(runFlow.env)
             }
-            ?: runFlow(context, runFlow)
+            ?: if (context.resolveFiles) runFlow(context, runFlow) else emptyList<MaestroCommand>().withEnv(runFlow.env)
 
-        val config = runFlow.file?.let {
+        val config = runFlow.file?.takeIf { context.resolveFiles }?.let {
             readConfig(context, runFlow.file)
         }
 
@@ -597,9 +600,9 @@ data class YamlFluentCommand(
                 it.toCommands(context)
                     .withEnv(retry.env)
             }
-            ?: retry(context, retry)
+            ?: if (context.resolveFiles) retry(context, retry) else emptyList<MaestroCommand>().withEnv(retry.env)
 
-        val config = retry.file?.let {
+        val config = retry.file?.takeIf { context.resolveFiles }?.let {
             readConfig(context, retry.file)
         }
 
