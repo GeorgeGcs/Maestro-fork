@@ -86,6 +86,9 @@ internal class HdcCallDiagnostics(
 
     @Synchronized fun end(phase: Phase, exit: Int? = null, bytes: Long? = null) { safely {
         if (finished) return@safely
+        if (phase == Phase.SPAWN && category.name.startsWith("INPUT_")) {
+            maestro.harmonyos.driver.StepTransport.active()?.record("kind=$category hdc=process_started callId=$callId")
+        }
         if (exit != null) exitCode = exit
         append(phase, "returned", bytes = bytes)
     } }

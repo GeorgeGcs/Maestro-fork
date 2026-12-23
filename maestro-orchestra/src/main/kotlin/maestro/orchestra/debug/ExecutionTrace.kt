@@ -19,10 +19,11 @@ data class ExecutionContext(
 
 data class ElementWaitObservation(val condition: String, val budgetMs: Long, val elapsedMs: Long, val satisfied: Boolean)
 
-data class ExecutionEvent(
+data class ExecutionEvent @JvmOverloads constructor(
     val sequence: Long,
     val elapsedNanos: Long,
     val elementWaits: List<ElementWaitObservation> = emptyList(),
+    @get:com.fasterxml.jackson.annotation.JsonIgnore val transport: List<String> = emptyList(),
 )
 
 data class RetryExecutionEvent(

@@ -160,7 +160,9 @@ class HarmonyOSDriverTest {
         val driver = driver(device)
         driver.open()
         try {
-            Maestro(driver).tap(14, 14, retryIfNoChange = true)
+            val trace = StepTransport(7)
+            trace.observe { Maestro(driver).tap(14, 14, retryIfNoChange = true) }
+            assertThat(trace.snapshot()).containsExactly("step=7 tap=retry reason=no_change")
             assertThat(device.commands).containsExactly(
                 listOf("uitest", "uiInput", "click", "14", "14"),
                 listOf("uitest", "uiInput", "click", "14", "14"),

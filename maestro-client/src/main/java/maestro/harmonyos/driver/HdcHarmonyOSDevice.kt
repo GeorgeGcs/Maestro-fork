@@ -372,26 +372,37 @@ class HdcHarmonyOSDevice(
     }
 
     private fun nativeHierarchy(deadline: Long, timeout: Duration): TreeNode {
+        val trace = StepTransport.active()
+        val query = trace?.query()
+        var route = "direct"
         layoutChannel?.let { channel ->
             val rpcBudget = minOf(timeout.dividedBy(2), Duration.ofSeconds(2))
             if (rpcBudget >= Duration.ofMillis(1)) {
                 try {
-                    return channel.snapshot(rpcBudget)
+                    return channel.snapshot(rpcBudget).also { trace?.record("layout=$query rpc=ok") }
                 } catch (error: HdcException) {
                     disableLayoutRpc(channel, error)
                 } catch (error: UitestLayoutException) {
                     disableLayoutRpc(channel, error)
                 }
-            }
+                route = "fallback"
+                trace?.record("layout=$query rpc=failed reason=$layoutReason policy=" +
+                    if (requireLayoutRpc) "required" else "fallback")
+            } else route = "rpc_budget_too_small"
         }
         if (requireLayoutRpc) throw HdcException("Required UITest layout RPC could not read the hierarchy: $layoutReason")
         val budget = remainingBudget(deadline, timeout)
-        return HierarchyReader(
-            hdc, deviceId,
-            commandTimeout = budget,
-            cleanupTimeout = Duration.ofSeconds(2),
-            totalTimeout = budget,
-        ).read()
+        return try {
+            HierarchyReader(
+                hdc, deviceId,
+                commandTimeout = budget,
+                cleanupTimeout = Duration.ofSeconds(2),
+                totalTimeout = budget,
+            ).read().also { trace?.record("layout=$query hdc=ok route=$route") }
+        } catch (error: Exception) {
+            trace?.record("layout=$query hdc=failed route=$route")
+            throw error
+        }
     }
 
     private data class ArkWebView(val node: TreeNode, val bounds: List<Int>)
@@ -481,11 +492,28 @@ class HdcHarmonyOSDevice(
         logLayoutBackend()
     }
 
-    override fun execute(arguments: List<String>, timeout: Duration): String = executeWithReceipt(arguments, timeout, false)
+    override fun execute(arguments: List<String>, timeout: Duration): String {
+        val trace = StepTransport.active()
+        if (trace == null || arguments.firstOrNull() != "uitest" || arguments.getOrNull(1) != "uiInput") {
+            return executeWithReceipt(arguments, timeout, false)
+        }
+        val action = "input=${trace.input()} kind=${HdcCommandCategory.shell(arguments)}"
+        trace.record("$action hdc=requested")
+        var receipt = "unknown"
+        return try {
+            executeWithReceipt(arguments, timeout, false) { receipt = it }.also {
+                trace.record("$action receipt=confirmed")
+            }
+        } catch (error: Exception) {
+            trace.record("$action receipt=$receipt")
+            throw error
+        }
+    }
 
     private fun diagnostic(arguments: List<String>, timeout: Duration): String = executeWithReceipt(arguments, timeout, true)
 
-    private fun executeWithReceipt(arguments: List<String>, timeout: Duration, readOnly: Boolean): String {
+    private fun executeWithReceipt(arguments: List<String>, timeout: Duration, readOnly: Boolean,
+                                   onStatus: ((String) -> Unit)? = null): String {
         checkInterrupted()
         require(arguments.isNotEmpty()) { "A device command is required" }
         if (arguments.first() == "aa") {
@@ -516,6 +544,7 @@ class HdcHarmonyOSDevice(
                 "Device command did not return its exit status", result.stdout, result.stderr,
             )
         val output = lines.dropLast(1).joinToString("\n").trimEnd()
+        if (status != 0) onStatus?.invoke("rejected")
         if (status != 0) {
             throw HarmonyOSCommandException("Device command failed (exit $status)", output, result.stderr, status, transportFailure)
         }

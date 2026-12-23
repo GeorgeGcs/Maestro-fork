@@ -438,7 +438,12 @@ class Maestro(
         recentScroll = false // consume the scroll hint (MA-4135)
 
         val point = Point(x, y)
+        var dispatched = false
         val dispatch: suspend () -> Unit = {
+            if (dispatched && retryIfNoChange && driver is maestro.drivers.HarmonyOSDriver) {
+                maestro.harmonyos.driver.StepTransport.active()?.record("tap=retry reason=no_change")
+            }
+            dispatched = true
             val repeats = if (longPress) 1 else tapRepeat?.repeat ?: 1
             repeat(repeats) {
                 val duration = measureTimeMillis {

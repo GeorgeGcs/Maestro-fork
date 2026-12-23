@@ -3,6 +3,10 @@ package maestro.harmonyos.layout
 import com.google.common.truth.Truth.assertThat
 import com.fasterxml.jackson.databind.ObjectMapper
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
+import maestro.harmonyos.driver.StepTransport
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import maestro.harmonyos.hdc.HdcClient
 import maestro.harmonyos.hdc.HdcCommandResult
 import maestro.harmonyos.hdc.HdcCommandRunner
@@ -95,6 +99,50 @@ class LayoutBackendTest {
 
     private fun listener() = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 4000 }
 
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `RPC disconnect retries reads only and never resends a click without a receipt`(confirmed: Boolean) {
+        listener().use { server ->
+            val fixture = HdcFixture(server.localPort).apply { acknowledge = confirmed }
+            val device = fixture.device()
+            val executor = Executors.newSingleThreadExecutor()
+            val trace = StepTransport(17)
+            try {
+                val peer = executor.submit {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        val input = socket.getInputStream()
+                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                    }
+                }
+                device.connect()
+                runBlocking {
+                    trace.observe {
+                        withContext(Dispatchers.IO) {
+                            assertThat(device.hierarchy(budget).attributes["text"]).isEqualTo("HDC")
+                            val args = listOf("uitest", "uiInput", "click", "12345", "54321")
+                            if (confirmed) device.execute(args, budget)
+                            else assertThrows(maestro.harmonyos.driver.HarmonyOSCommandException::class.java) {
+                                device.execute(args, budget)
+                            }
+                        }
+                    }
+                }
+                peer.get(5, TimeUnit.SECONDS)
+                assertThat(fixture.clicks).isEqualTo(1)
+                assertThat(fixture.dumps).isEqualTo(1)
+                val lines = trace.snapshot()
+                assertThat(lines.first()).startsWith("step=17 layout=1 rpc=failed reason=rpc_read_failed_")
+                assertThat(lines).contains("step=17 layout=1 hdc=ok route=fallback")
+                assertThat(lines.last()).isEqualTo("step=17 input=1 kind=INPUT_TAP receipt=" + if (confirmed) "confirmed" else "unknown")
+                assertThat(lines.joinToString()).doesNotContain("12345")
+            } finally {
+                device.disconnect()
+                executor.shutdownNow()
+            }
+        }
+    }
+
     @Test
     fun `rotation is sent once and read back before success`() {
         listener().use { server ->
@@ -164,10 +212,17 @@ class LayoutBackendTest {
 
     private inner class HdcFixture(private val port: Int, private val owner: String = deviceId) {
         var dumps = 0
+        var clicks = 0
+        var acknowledge = false
 
         fun device(requireLayoutRpc: Boolean = false): HdcHarmonyOSDevice {
             val runner = HdcCommandRunner { command, _ ->
                 val response = when {
+                    command.last().let { it.contains("uiInput") && it.contains("click") } -> {
+                        clicks++
+                        val marker = Regex("MAESTRO_EXIT_[a-f0-9]+=").find(command.joinToString(" "))!!.value
+                        if (acknowledge) "No Error\n${marker}0\n" else "No Error"
+                    }
                     command.drop(1) == listOf("list", "targets") -> deviceId
                     command.drop(1) == listOf("fport", "ls") -> "$owner tcp:$port localabstract:uitest_socket [Forward]"
                     command.last().startsWith("'uitest' 'dumpLayout'") -> { dumps++; "layout saved" }

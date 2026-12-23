@@ -217,6 +217,7 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
             val id = steps[context.executionSequence]
             try { onCommandFinished(cmd, outcome, startedAt, finishedAt) }
             finally {
+                recordTransport(id, event)
                 observeTrace { retryTrace.stepFinished(checkNotNull(id), context, outcome.javaClass.simpleName,
                     (outcome as? CommandOutcome.Failed)?.error, event) }
             }
@@ -224,7 +225,19 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
 
         override fun onCommandExecutionInterrupted(cmd: MaestroCommand, context: ExecutionContext, error: Throwable,
             startedAt: Long, finishedAt: Long, event: ExecutionEvent) = observeTrace {
+            recordTransport(steps[context.executionSequence], event)
             retryTrace.stepFinished(checkNotNull(steps[context.executionSequence]), context, "Interrupted", error, event)
+        }
+
+        private fun recordTransport(id: String?, event: ExecutionEvent) {
+            if (id == null || event.transport.isEmpty()) return
+            try {
+                val file = directory.resolve("transport-$id.log")
+                Files.write(file, event.transport, java.nio.file.StandardOpenOption.CREATE_NEW)
+                attempt.recordFile(id, "log", file, "after")
+            } catch (error: Exception) {
+                org.slf4j.LoggerFactory.getLogger(javaClass).warn("Step transport log unavailable: {}", error.javaClass.simpleName)
+            }
         }
 
         override fun onRetryExecution(event: RetryExecutionEvent) = retryTrace.retry(event)

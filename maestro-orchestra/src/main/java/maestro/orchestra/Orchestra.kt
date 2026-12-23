@@ -62,6 +62,7 @@ import maestro.orchestra.debug.ArtifactCollector
 import maestro.orchestra.debug.CommandOutcome
 import maestro.orchestra.debug.ElementWaitObservation
 import maestro.orchestra.debug.ExecutionContext
+import maestro.harmonyos.driver.StepTransport
 import maestro.orchestra.debug.ExecutionEvent
 import maestro.orchestra.debug.ExecutionTraceArtifacts
 import maestro.orchestra.debug.ExecutionTraceEnd
@@ -225,6 +226,7 @@ class Orchestra(
     private data class ExecutingCommand(
         val command: MaestroCommand,
         val context: ExecutionContext,
+        val transport: StepTransport?,
         var terminal: Boolean = false,
         val elementWaits: MutableList<ElementWaitObservation> = mutableListOf(),
     )
@@ -510,7 +512,7 @@ class Orchestra(
                         // failed command instead of leaving the step stuck in RUNNING.
                         val evaluatedCommand = command.evaluateScripts(jsEngine)
                         updateMetadata(command, getMetadata(command).copy(evaluatedCommand = evaluatedCommand))
-                        executeCommand(evaluatedCommand, config)
+                        executeObserved(evaluatedCommand, config)
                         dispatchFinished(command, CommandOutcome.Completed, sequenceNumber)
                         onCommandComplete(index, command)
                     } catch (e: MaestroException) {
@@ -573,6 +575,11 @@ class Orchestra(
     /**
      * Returns true if the command mutated device state (i.e. interacted with the device), false otherwise.
      */
+    private suspend fun executeObserved(command: MaestroCommand, config: MaestroConfig?): Boolean {
+        val trace = executingCommands.last().transport ?: return executeCommand(command, config)
+        return trace.observe { executeCommand(command, config) }
+    }
+
     private suspend fun executeCommand(maestroCommand: MaestroCommand, config: MaestroConfig?): Boolean {
         val command = maestroCommand.asCommand()
         if (command !is AssertConditionCommand) assertionSample = null
@@ -1247,10 +1254,15 @@ class Orchestra(
         val startedAt = commandStartTimes.remove(sequenceNumber) ?: finishedAt
         val frame = executingCommands.last { it.context.executionSequence == sequenceNumber }
         frame.terminal = true
-        val event = traceEvent(immutable(frame.elementWaits))
+        val event = terminalEvent(frame)
         dispatch("onCommandExecutionFinished") {
             it.onCommandExecutionFinished(command, frame.context, outcome, startedAt, finishedAt, event)
         }
+    }
+
+    private fun terminalEvent(frame: ExecutingCommand): ExecutionEvent {
+        val event = traceEvent(immutable(frame.elementWaits))
+        return frame.transport?.let { event.copy(transport = immutable(it.snapshot())) } ?: event
     }
 
     private suspend inline fun <T> observeCommand(
@@ -1263,7 +1275,7 @@ class Orchestra(
             immutable(retryFrames), scopeOwner, phase, immutable(executingCommands.filter {
                 it.command.asCommand()?.optional == true || it.command.elementSelector()?.optional == true
             }.map { it.context.executionSequence }))
-        val frame = ExecutingCommand(command, context)
+        val frame = ExecutingCommand(command, context, if (maestro.driver is HarmonyOSDriver) StepTransport(sequence) else null)
         executingCommands.addLast(frame)
         val startedAt = System.currentTimeMillis()
         commandStartTimes[sequence] = startedAt
@@ -1275,7 +1287,7 @@ class Orchestra(
             if (!frame.terminal) {
                 frame.terminal = true
                 commandStartTimes.remove(sequence)
-                val event = traceEvent(immutable(frame.elementWaits))
+                val event = terminalEvent(frame)
                 val finishedAt = System.currentTimeMillis()
                 dispatch("onCommandExecutionInterrupted") {
                     it.onCommandExecutionInterrupted(command, context, error, startedAt, finishedAt, event)
@@ -1392,7 +1404,7 @@ class Orchestra(
                             // failed command instead of leaving the step stuck in RUNNING.
                             val evaluatedCommand = command.evaluateScripts(jsEngine)
                             updateMetadata(command, getMetadata(command).copy(evaluatedCommand = evaluatedCommand))
-                            executeCommand(evaluatedCommand, config)
+                            executeObserved(evaluatedCommand, config)
                                 .also {
                                     dispatchFinished(command, CommandOutcome.Completed, sequenceNumber)
                                     onCommandComplete(index, command)
