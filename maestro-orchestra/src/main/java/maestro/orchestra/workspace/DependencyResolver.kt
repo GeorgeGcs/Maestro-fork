@@ -2,6 +2,7 @@ package maestro.orchestra.workspace
 
 import maestro.orchestra.CompositeCommand
 import maestro.orchestra.MaestroCommand
+import maestro.orchestra.normalizeScreenshotPath
 import maestro.orchestra.yaml.MaestroFlowParser
 import maestro.utils.FileAccessScope
 import java.nio.file.Files
@@ -31,7 +32,9 @@ object DependencyResolver {
                 }
 
                 val flowContent = Files.readString(currentFile)
-                val commands = MaestroFlowParser.parseFlow(currentFile, flowContent, FileAccessScope.everything)
+                // Only expand inline commands here. The queue visits external Flows once,
+                // with each Flow as the anchor for its own files, even across cycles.
+                val commands = MaestroFlowParser.parseForInspection(currentFile, flowContent, Int.MAX_VALUE)
 
                 // Discover dependencies from each command
                 val dependencies = commands.flatMap { maestroCommand ->
@@ -69,9 +72,11 @@ object DependencyResolver {
             resolveDependencyFile(currentFile, retry.sourceDescription)?.let { commandDependencies.add(it) }
         }
 
-        // Check for assertScreenshot commands and add the reference image as a dependency
-        maestroCommand.assertScreenshotCommand?.let { assertScreenshot ->
-            resolveDependencyFile(currentFile, assertScreenshot.path)?.let { commandDependencies.add(it) }
+        // Orchestra normalizes the name after interpolation. Only static names are known here.
+        maestroCommand.assertScreenshotCommand?.path?.let { path ->
+            if (path.isNotBlank() && "\${" !in path) {
+                resolveDependencyFile(currentFile, normalizeScreenshotPath(path))?.let { commandDependencies.add(it) }
+            }
         }
 
         // Check for addMedia commands and add the dependency if it exists (mediaPaths is not null)
@@ -102,20 +107,10 @@ object DependencyResolver {
         return commandDependencies
     }
 
-    private fun resolvePath(flowPath: Path, requestedPath: String): Path {
-        val path = flowPath.fileSystem.getPath(requestedPath)
-
-        return if (path.isAbsolute) {
-            path
-        } else {
-            flowPath.resolveSibling(path).toAbsolutePath()
-        }
-    }
-
     private fun resolveDependencyFile(currentFile: Path, requestedPath: String?): Path? {
-        val trimmed = requestedPath?.trim()
-        if (trimmed.isNullOrEmpty()) return null
-        val resolved = resolvePath(currentFile, trimmed)
+        if (requestedPath.isNullOrBlank()) return null
+        // Preserve quoted filename whitespace and normalize relative segments just as the reader does.
+        val resolved = FileAccessScope.everything.resolve(currentFile.parent, requestedPath)
         return if (resolved.exists() && !Files.isDirectory(resolved)) resolved else null
     }
 

@@ -1,10 +1,10 @@
 package maestro.orchestra.workspace
 
 import com.google.common.truth.Truth.assertThat
-import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.zip.ZipFile
 import kotlin.io.path.writeText
 
 class DependencyResolverTest {
@@ -346,7 +346,6 @@ class DependencyResolverTest {
         assertThat(dependencies).contains(retryNested)
     }
 
-    @Disabled("Parser has no cycle detection; this test triggers StackOverflowError during YAML parse, which in turn poisons kotlin.text.LinesIterator <clinit> for the whole test JVM. Re-enable once YamlFluentCommand.runFlow rejects cycles explicitly.")
     @Test
     fun `test circular dependency prevention`(@TempDir tempDir: Path) {
         val flow1 = tempDir.resolve("flow1.yaml")
@@ -367,8 +366,57 @@ class DependencyResolverTest {
 
         val dependencies = DependencyResolver.discoverAllDependencies(flow1)
 
-        assertThat(dependencies.size).isAtLeast(1)
-        assertThat(dependencies).contains(flow1)
+        assertThat(dependencies).containsExactly(flow1, flow2)
+    }
+
+    @Test
+    fun `subflow hooks and inline commands only include files relative to the declaring Flow`(@TempDir tempDir: Path) {
+        val main = tempDir.resolve("main.yaml")
+        val child = tempDir.resolve("sub/child.yaml")
+        child.parent.toFile().mkdirs()
+        main.writeText("""
+            appId: com.example.app
+            ---
+            - runFlow: sub/child.yaml
+        """.trimIndent())
+        child.writeText("""
+            appId: com.example.app
+            onFlowStart:
+              - runScript: setup.js
+            onFlowComplete:
+              - addMedia: [photo.png]
+            ---
+            - retry:
+                commands:
+                  - assertScreenshot: reference.png
+        """.trimIndent())
+
+        val files = listOf("setup.js", "photo.png", "reference.png").map { name ->
+            tempDir.resolve(name).writeText("unrelated parent file")
+            child.resolveSibling(name).also { it.writeText("subflow input") }
+        }
+
+        assertThat(DependencyResolver.discoverAllDependencies(main))
+            .containsExactlyElementsIn(listOf(main, child) + files)
+    }
+
+    @Test
+    fun `quoted filenames keep leading spaces and relative paths are normalized before lookup`(@TempDir tempDir: Path) {
+        val main = tempDir.resolve("main.yaml")
+        main.writeText("""
+            appId: com.example.app
+            ---
+            - runScript: " setup.js"
+            - addMedia: [" photo.png", "unused/../cover.png"]
+        """.trimIndent())
+        val script = tempDir.resolve(" setup.js")
+        val image = tempDir.resolve(" photo.png")
+        val cover = tempDir.resolve("cover.png")
+        listOf(script, image, cover).forEach { it.writeText("referenced") }
+        tempDir.resolve("setup.js").writeText("unrelated")
+        tempDir.resolve("photo.png").writeText("unrelated")
+
+        assertThat(DependencyResolver.discoverAllDependencies(main)).containsExactly(main, script, image, cover)
     }
 
     @Test
@@ -605,6 +653,33 @@ class DependencyResolverTest {
         assertThat(dependencies).hasSize(2)
         assertThat(dependencies).contains(mainFlow)
         assertThat(dependencies).contains(referenceImage)
+    }
+
+    @Test
+    fun `single Flow archive uses runtime screenshot names and leaves expressions unresolved`(@TempDir tempDir: Path) {
+        val main = tempDir.resolve("main.yaml")
+        main.writeText("""
+            appId: com.example.app
+            ---
+            - launchApp
+            - assertScreenshot: reference
+            - assertScreenshot: photo.jpg
+            - assertScreenshot: "${'$'}{NAME}"
+        """.trimIndent())
+        val png = tempDir.resolve("reference.png")
+        val jpg = tempDir.resolve("photo.jpg")
+        listOf(png, jpg).forEach { it.writeText("expected reference") }
+        listOf("reference", "photo.jpg.png", "\${NAME}", "\${NAME}.png").forEach {
+            tempDir.resolve(it).writeText("unrelated")
+        }
+
+        assertThat(DependencyResolver.discoverAllDependencies(main)).containsExactly(main, png, jpg)
+        val archive = tempDir.resolve("workspace.zip")
+        WorkspaceUtils.createWorkspaceZip(main, archive)
+        ZipFile(archive.toFile()).use { zip ->
+            val entries = zip.entries().asSequence().map { it.name }.toList()
+            assertThat(entries).containsExactly("main.yaml", "config.yaml", "reference.png", "photo.jpg")
+        }
     }
 
     @Test

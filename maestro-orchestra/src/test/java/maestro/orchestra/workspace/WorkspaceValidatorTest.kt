@@ -1,5 +1,6 @@
 package maestro.orchestra.workspace
 
+import com.github.michaelbull.result.getOrElse
 import com.google.common.truth.Truth.assertThat
 import maestro.js.GraalJsEngine
 import maestro.js.JsEngine
@@ -35,7 +36,8 @@ class WorkspaceValidatorTest {
         val zip = File(tempDir, "workspace_${System.nanoTime()}.zip")
         ZipOutputStream(zip.outputStream()).use { zos ->
             resourceDir.walkTopDown().filter { it.isFile }.forEach { file ->
-                val entryName = file.relativeTo(resourceDir).path
+                // ZIP entry names use '/' even when the fixture is read on Windows.
+                val entryName = file.relativeTo(resourceDir).invariantSeparatorsPath
                 zos.putNextEntry(ZipEntry(entryName))
                 file.inputStream().use { it.copyTo(zos) }
                 zos.closeEntry()
@@ -490,12 +492,10 @@ class WorkspaceValidatorTest {
             excludeTags = emptyList(),
         )
 
-        assertThat(result.isOk).isTrue()
-        val commands = result.value.flows.first().commands
-        val addMediaCmd = commands.mapNotNull { it.addMediaCommand }.first()
-        addMediaCmd.mediaPaths.forEach { path ->
-            assertThat(path).doesNotContain("..")
-        }
+        val flow = result.getOrElse { throw it }.flows.single()
+        assertThat(flow.name).isEqualTo("main")
+        val addMediaCmd = flow.commands.mapNotNull { it.addMediaCommand }.single()
+        assertThat(addMediaCmd.mediaPaths).containsExactly("/test-image.jpg")
     }
 
     @Test
@@ -510,16 +510,14 @@ class WorkspaceValidatorTest {
             excludeTags = emptyList(),
         )
 
-        assertThat(result.isOk).isTrue()
-        val mainFlowResult = result.value.flows.first { it.name == "test" }
+        val mainFlowResult = result.getOrElse { throw it }.flows.single()
+        assertThat(mainFlowResult.name).isEqualTo("test")
         val addMediaCmd = mainFlowResult.commands
             .mapNotNull { it.runFlowCommand }
             .flatMap { it.commands }
             .mapNotNull { it.addMediaCommand }
-            .first()
-        addMediaCmd.mediaPaths.forEach { path ->
-            assertThat(path).doesNotContain("..")
-        }
+            .single()
+        assertThat(addMediaCmd.mediaPaths).containsExactly("/e2e-image.jpg")
     }
 
     @Test
