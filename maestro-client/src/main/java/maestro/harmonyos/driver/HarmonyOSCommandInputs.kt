@@ -1,6 +1,7 @@
 package maestro.harmonyos.driver
 
 import maestro.KeyCode
+import maestro.Point
 import java.net.URI
 import java.net.URISyntaxException
 import java.nio.file.Files
@@ -9,6 +10,41 @@ import java.nio.file.Path
 
 /** Shared input checks for offline inspection and execution. They never open a device. */
 object HarmonyOSCommandInputs {
+    @JvmSynthetic
+    fun launchArgument(key: String, value: Any): List<String> {
+        requireIdentifier(key, "Launch argument name")
+        return when (value) {
+            is String -> {
+                require('\u0000' !in value && !value.startsWith('-')) {
+                    "aa string launch arguments cannot contain NUL or start with '-'"
+                }
+                if (value.isEmpty()) listOf("--psn", key) else listOf("--ps", key, value)
+            }
+            is Boolean -> listOf("--pb", key, value.toString())
+            is Byte, is Short, is Int, is Long -> {
+                val number = (value as Number).toLong()
+                require(number in 0..Int.MAX_VALUE.toLong()) { "aa integer launch arguments must be between 0 and ${Int.MAX_VALUE}" }
+                listOf("--pi", key, number.toString())
+            }
+            else -> unsupported("launch arguments of type ${value.javaClass.simpleName}")
+        }
+    }
+
+    @JvmSynthetic
+    fun checkEraseCount(charactersToErase: Int) {
+        require(charactersToErase in 0..10000) { "eraseText requires a count between 0 and 10000" }
+    }
+
+    @JvmSynthetic
+    fun checkSwipeDuration(durationMs: Long) {
+        require(durationMs > 0) { "Swipe duration must be positive" }
+    }
+
+    @JvmSynthetic
+    fun checkSwipeEndpoints(start: Point, end: Point) {
+        require(start != end) { "Swipe endpoints must differ" }
+    }
+
     @JvmSynthetic
     fun keyEvent(code: KeyCode): String = when (code) {
         KeyCode.BACK -> "Back"

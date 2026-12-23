@@ -423,6 +423,25 @@ class HarmonyOSDriverTest {
     }
 
     @Test
+    fun `invalid erase counts and swipe arguments are rejected before input dispatch`() {
+        val device = Device()
+        val driver = driver(device)
+        driver.open()
+        driver.eraseText(0)
+        for (count in listOf(-1, 10001)) {
+            assertThrows(IllegalArgumentException::class.java) { driver.eraseText(count) }
+        }
+        val duration = assertThrows(IllegalArgumentException::class.java) { driver.swipe(SwipeDirection.DOWN, 0) }
+        assertThat(duration.message).isEqualTo("Swipe duration must be positive")
+        val points = assertThrows(IllegalArgumentException::class.java) {
+            driver.swipe(Point(10, 20), Point(10, 20), 500)
+        }
+        assertThat(points.message).isEqualTo("Swipe endpoints must differ")
+        assertThat(device.commands).isEmpty()
+        driver.close()
+    }
+
+    @Test
     fun `input failure is preserved without retrying side effects`() {
         val device = Device()
         val driver = driver(device)

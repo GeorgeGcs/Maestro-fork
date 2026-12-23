@@ -10,6 +10,7 @@ import maestro.orchestra.AssertScreenshotCommand
 import maestro.orchestra.Command
 import maestro.orchestra.CompositeCommand
 import maestro.orchestra.Condition
+import maestro.orchestra.EraseTextCommand
 import maestro.orchestra.LaunchAppCommand
 import maestro.orchestra.MaestroCommand
 import maestro.orchestra.MaestroConfig
@@ -22,12 +23,14 @@ import maestro.orchestra.RunScriptCommand
 import maestro.orchestra.ScrollUntilVisibleCommand
 import maestro.orchestra.SetPermissionsCommand
 import maestro.orchestra.StartRecordingCommand
+import maestro.orchestra.SwipeCommand
 import maestro.orchestra.TakeScreenshotCommand
 import maestro.orchestra.TravelCommand
 import maestro.orchestra.WaitForAnimationToEndCommand
 import maestro.orchestra.isTruthyConditionValue
 import maestro.orchestra.normalizeScreenshotPath
 import maestro.orchestra.screenshotThreshold
+import maestro.orchestra.util.Env
 import maestro.orchestra.util.NumericFields
 import maestro.orchestra.validateCommandOutputPath
 import maestro.orchestra.yaml.YamlCommandReader
@@ -237,8 +240,32 @@ internal class FlowInspector(
                 HarmonyOSCommandInputs.permission(values)
             }
         }
+        fun launchArguments(values: Map<String, Any?>?) {
+            var dynamic = false
+            values?.forEach { (key, value) ->
+                // Env.evaluateScriptsIncludingKeys resolves both names and string values.
+                if (value == null) throw Env.MissingValueError("launchArguments", setOf(key))
+                if (key.hasExpression() || value is String && value.hasExpression()) {
+                    dynamic = true
+                } else {
+                    HarmonyOSCommandInputs.launchArgument(key, value)
+                }
+            }
+            if (dynamic) issue("DYNAMIC_ARGUMENT", "Check launchApp arguments at runtime.")
+        }
         try {
             when (command) {
+                is EraseTextCommand -> command.charactersToErase?.let(HarmonyOSCommandInputs::checkEraseCount)
+                is SwipeCommand -> {
+                    HarmonyOSCommandInputs.checkSwipeDuration(command.duration)
+                    // Only absolute coordinate swipes supply both points before device lookup.
+                    val start = command.startPoint
+                    val end = command.endPoint
+                    if (command.direction == null && command.startRelative == null && command.endRelative == null &&
+                        start != null && end != null) {
+                        HarmonyOSCommandInputs.checkSwipeEndpoints(start, end)
+                    }
+                }
                 is PressKeyCommand -> HarmonyOSCommandInputs.keyEvent(command.code)
                 is OpenLinkCommand -> {
                     if (command.autoVerify != true && command.link.hasExpression()) {
@@ -248,7 +275,10 @@ internal class FlowInspector(
                     }
                 }
                 is SetPermissionsCommand -> permissions(command.permissions)
-                is LaunchAppCommand -> permissions(command.permissions)
+                is LaunchAppCommand -> {
+                    permissions(command.permissions)
+                    launchArguments(command.launchArguments)
+                }
                 is AssertConditionCommand -> timeout(command.timeout) { command.timeoutMs() }
                 is ScrollUntilVisibleCommand -> timeout(command.timeout) { command.normalizedTimeout() }
                 is WaitForAnimationToEndCommand -> timeout(command.timeout) { command.normalizedTimeout() }

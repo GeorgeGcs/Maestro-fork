@@ -158,22 +158,7 @@ class HarmonyOSDriver(
         val arguments = mutableListOf("aa", "start", "-b", appId, "-a", ability)
         (config.moduleName ?: discovered?.moduleName)?.let { arguments += listOf("-m", it) }
         launchArguments.forEach { (key, value) ->
-            requireIdentifier(key, "Launch argument name")
-            arguments += when (value) {
-                is String -> {
-                    require('\u0000' !in value && !value.startsWith('-')) {
-                        "aa string launch arguments cannot contain NUL or start with '-'"
-                    }
-                    if (value.isEmpty()) listOf("--psn", key) else listOf("--ps", key, value)
-                }
-                is Boolean -> listOf("--pb", key, value.toString())
-                is Byte, is Short, is Int, is Long -> {
-                    val number = (value as Number).toLong()
-                    require(number in 0..Int.MAX_VALUE.toLong()) { "aa integer launch arguments must be between 0 and ${Int.MAX_VALUE}" }
-                    listOf("--pi", key, number.toString())
-                }
-                else -> unsupported("launch arguments of type ${value.javaClass.simpleName}")
-            }
+            arguments += HarmonyOSCommandInputs.launchArgument(key, value)
         }
         aa(arguments, "start ability successfully.")
         awaitAppFocus(appId, if (launchArguments.isEmpty()) arguments else null)
@@ -314,8 +299,8 @@ class HarmonyOSDriver(
     private fun swipe(start: Point, end: Point, durationMs: Long, info: DeviceInfo) {
         validatePoint(start, info)
         validatePoint(end, info)
-        require(durationMs > 0) { "Swipe duration must be positive" }
-        require(start != end) { "Swipe endpoints must differ" }
+        HarmonyOSCommandInputs.checkSwipeDuration(durationMs)
+        HarmonyOSCommandInputs.checkSwipeEndpoints(start, end)
         // UITest accepts velocity, not duration; requested duration is approximate at its limits.
         val velocity = (hypot((end.x - start.x).toDouble(), (end.y - start.y).toDouble()) * 1000 / durationMs)
             .roundToInt().coerceIn(200, 40000)
@@ -355,7 +340,7 @@ class HarmonyOSDriver(
 
     override fun eraseText(charactersToErase: Int) {
         requireOpen()
-        require(charactersToErase in 0..10000) { "eraseText requires a count between 0 and 10000" }
+        HarmonyOSCommandInputs.checkEraseCount(charactersToErase)
         repeat(charactersToErase) { pressKey(KeyCode.BACKSPACE) }
     }
 

@@ -268,6 +268,56 @@ class HarmonyOsFlowCheckTest {
         check(flow("- runFlow: {when: {platform: iOS}, commands: [{pressKey: Lock}]}"), "passed")
     }
 
+    @Test fun `driver rejects static launch erase and swipe arguments before earlier device actions`() {
+        val file = flow("""
+            - tapOn: Submit
+            - launchApp: {arguments: {order: -1}}
+            - eraseText: 10001
+            - swipe: {direction: DOWN, duration: 0}
+            - swipe: {start: "100,100", end: "100,100"}
+        """)
+        val result = check(file, "blocked")
+        assertThat(codes(result)).isEqualTo(List(4) { "INVALID_ARGUMENT" })
+        val diagnostics = result["diagnostics"]
+        assertThat(diagnostics.map { it["line"].asInt() }).containsExactly(4, 5, 6, 7).inOrder()
+        assertThat(diagnostics[0]["message"].asText()).contains("integer launch arguments")
+        assertThat(diagnostics[1]["message"].asText()).contains("eraseText")
+        assertThat(diagnostics[2]["message"].asText()).contains("duration")
+        assertThat(diagnostics[3]["message"].asText()).contains("endpoints")
+        val scope = FileAccessScope.under(root)
+        val commands = HarmonyOsFlowCheck.readCommands(file, scope)
+        assertThat(commands[2].launchAppCommand!!.launchArguments!!["order"]).isEqualTo(-1)
+        assertThat(HarmonyOsFlowCheck.inspect(commands, file, scope)).isEqualTo(HarmonyOsFlowCheck.check(file))
+        assertThat(commands).isEqualTo(YamlCommandReader.readCommands(file))
+    }
+
+    @Test fun `driver input checks preserve valid bounds dynamic arguments and device-dependent gestures`() {
+        check(flow("""
+            - launchApp: {arguments: {order: 0, max: 2147483647, active: true, empty: "", name: "熊猫"}}
+            - eraseText
+            - eraseText: 0
+            - eraseText: 10000
+            - swipe: {direction: DOWN, duration: 1}
+            - swipe: {start: "100,100", end: "101,100"}
+            - swipe: {start: "50%,50%", end: "51%,50%"}
+            - swipe: {from: {text: Panel}, direction: UP}
+        """), "passed")
+        for (argument in listOf("2147483648", "'-not-an-option'")) {
+            assertThat(codes(check(flow("- launchApp: {arguments: {order: $argument}}"), "blocked")))
+                .containsExactly("INVALID_ARGUMENT")
+        }
+        val dynamic = flow("""
+            - launchApp: {arguments: {"${'$'}{NAME}": 1, order: "${'$'}{ORDER}"}}
+            - launchApp: {arguments: {order: -1}, optional: true}
+            - runFlow: {when: {visible: Next}, commands: [{eraseText: 10001}]}
+            - swipe: {direction: DOWN, duration: 0, optional: true}
+        """)
+        assertThat(codes(check(dynamic, "deferred"))).containsExactly(
+            "DYNAMIC_ARGUMENT", "INVALID_ARGUMENT", "INVALID_ARGUMENT", "INVALID_ARGUMENT")
+        check(flow("- launchApp: {arguments: {other: '\${VALUE}', order: -1}}"), "blocked")
+        check(flow("- runFlow: {when: {platform: iOS}, commands: [{eraseText: 10001}]}"), "passed")
+    }
+
     @Test fun `scroll and animation timeouts keep their command-specific runtime semantics`() {
         for (prefix in listOf("scrollUntilVisible: {element: Next, ", "waitForAnimationToEnd: {")) {
             fun command(timeout: String) = flow("- tapOn: Submit\n- ${prefix}timeout: '$timeout'}")
