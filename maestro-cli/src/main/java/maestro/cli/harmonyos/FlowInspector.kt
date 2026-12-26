@@ -40,6 +40,15 @@ import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 
+internal data class FlowReference(
+    val from: Path, val line: Int?, val to: Path, val kind: String, val conditional: Boolean,
+)
+
+internal interface FlowObserver {
+    fun reference(chain: List<FlowReference>)
+    fun recording()
+}
+
 /** Inspect command models in execution order, including hooks. Never evaluate an expression
  * or infer a prohibition from a command missing in the Agent's capability list. */
 internal class FlowInspector(
@@ -47,6 +56,7 @@ internal class FlowInspector(
     private val scope: FileAccessScope,
     private val inputsOnly: Boolean = false,
     private val workspaceNames: Set<Path>? = null,
+    private val observer: FlowObserver? = null,
 ) {
     private val generated = mutableSetOf<Path>()
     private var dynamicCapture = false
@@ -67,9 +77,10 @@ internal class FlowInspector(
         optional: Boolean,
         depth: Int,
         config: MaestroConfig? = YamlCommandReader.getConfig(items),
+        chain: List<FlowReference> = emptyList(),
     ) {
         if (depth > HarmonyOsFlowSources.MAX_DEPTH) HarmonyOsFlowSources.limit(file, "Command nesting too deep.")
-        config?.onFlowStart?.let { walk(it.commands, file, parent, optional, depth + 1) }
+        config?.onFlowStart?.let { walk(it.commands, file, parent, optional, depth + 1, chain = chain) }
         for (item in items) {
             if (report.exhausted) return
             if (++visited > HarmonyOsFlowSources.MAX_COMMANDS) HarmonyOsFlowSources.limit(file, "Too many commands.")
@@ -96,13 +107,22 @@ internal class FlowInspector(
             fun issue(code: String, message: String, defer: Boolean = maySkip) =
                 report.issue(code, message, origin, item.sourceInfo, defer)
 
+            var childChain = chain
             fun reference(value: String, kind: String, anchor: Path = origin.parent): Path? {
                 if (value.hasExpression()) {
                     issue("DYNAMIC_REFERENCE", "The $kind path depends on an expression. Check it at runtime.", true)
                     return null
                 }
                 val path = scope.reference(anchor, value)
-                if (path.readableFile()) return path
+                if (path.readableFile()) {
+                    if (observer != null) {
+                        val edge = FlowReference(origin, item.sourceInfo?.startLine, path, kind, maySkip)
+                        val trace = chain + edge
+                        observer.reference(trace)
+                        if (kind == "flow") childChain = trace
+                    }
+                    return path
+                }
                 if (kind == "screenshot" && !Files.exists(path) &&
                     ((dynamicCapture && value.endsWith(".png", ignoreCase = true)) || Path.of(value).normalize() in generated)) {
                     issue("RUNTIME_SCREENSHOT", "An earlier takeScreenshot may provide $value. Check it at runtime.", true)
@@ -150,7 +170,7 @@ internal class FlowInspector(
                         // RetryCommand.config() is null even for file-backed retry commands.
                         val nested = command.subCommands()
                         val childConfig = if (command is RetryCommand) command.config else command.config()
-                        walk(nested, target, reach, isOptional, depth + 1, childConfig ?: YamlCommandReader.getConfig(nested))
+                        walk(nested, target, reach, isOptional, depth + 1, childConfig ?: YamlCommandReader.getConfig(nested), childChain)
                     }
                     is RunScriptCommand -> reference(command.sourceDescription, "script")
                     is AddMediaCommand -> {
@@ -174,6 +194,7 @@ internal class FlowInspector(
                         }
                     }
                     is TakeScreenshotCommand, is StartRecordingCommand -> if (canRun) {
+                        if (command is StartRecordingCommand) observer?.recording()
                         val path = if (command is TakeScreenshotCommand) command.path else (command as StartRecordingCommand).path
                         if (path.hasExpression()) {
                             issue("DYNAMIC_REFERENCE", "Check the $name output path at runtime.", true)
@@ -213,7 +234,7 @@ internal class FlowInspector(
                 issue("INVALID_INPUT", "Invalid file path: ${error.reason}.")
             }
         }
-        config?.onFlowComplete?.let { walk(it.commands, file, parent, optional, depth + 1) }
+        config?.onFlowComplete?.let { walk(it.commands, file, parent, optional, depth + 1, chain = chain) }
     }
 
     /** Only call value checks shared with execution. No command or driver is instantiated. */

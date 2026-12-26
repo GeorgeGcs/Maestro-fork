@@ -64,6 +64,8 @@ internal class HarmonyOsFlowSources(private val scope: FileAccessScope) {
     private var sourceBytes = 0L
     private var documents = 0
     private var commands = 0
+    var ordered: Set<Path> = emptySet()
+        private set
     var workspaceNames: Set<Path>? = null
         private set
 
@@ -83,6 +85,7 @@ internal class HarmonyOsFlowSources(private val scope: FileAccessScope) {
             if (size > MAX_SOURCE_SIZE || bytes > MAX_TOTAL_SIZE) limit(file, "YAML scan exceeds the input size limit.")
         }
         config?.let {
+            scope.resolve(it.parent ?: it, it.toString())
             if (!it.readableFile()) throw FlowInputProblem("INVALID_INPUT", it, "Expected a workspace config file.")
             checkSize(it)
         }
@@ -92,6 +95,11 @@ internal class HarmonyOsFlowSources(private val scope: FileAccessScope) {
                 path.readableFile() -> checkSize(path)
                 Files.isDirectory(path) -> Files.walk(path, 33).use { paths ->
                     paths.skip(1).forEach { entry ->
+                        // The planner may read a linked config or header before the command mapper.
+                        if (scope !== FileAccessScope.everything && (Files.isSymbolicLink(entry) ||
+                            entry.extension == "yaml" || entry.extension == "yml")) {
+                            scope.resolve(path, entry.toString())
+                        }
                         names?.add(entry.fileName)
                         if (++entries > 50_000 || path.relativize(entry).nameCount > 32 &&
                             Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
@@ -110,6 +118,7 @@ internal class HarmonyOsFlowSources(private val scope: FileAccessScope) {
             val header = YamlCommandReader.readConfig(path, scope)
             MaestroConfig(appId = header.appId, name = header.name, tags = header.tags)
         }
+        ordered = plan.sequence.flows.toSet()
         val selected = (plan.sequence.flows + plan.flowsToRun).toSet()
         // The execution planner reads commands before filtering by tag. Even filtered files
         // must parse and supply eager dependencies, but their actions will never run.

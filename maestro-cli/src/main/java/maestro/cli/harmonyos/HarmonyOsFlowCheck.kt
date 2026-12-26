@@ -66,6 +66,7 @@ object HarmonyOsFlowCheck {
 internal class FlowCheckReport {
     val screenshots = ScreenshotChecks()
     private val diagnostics = mutableListOf<Map<String, Any>>()
+    val findings: List<Map<String, Any>> get() = diagnostics
     private val assets = linkedSetOf<Map<String, String>>()
     var exhausted = false
         private set
