@@ -6,6 +6,36 @@ import java.io.File
 import kotlin.math.pow
 import kotlin.math.sqrt
 
+/** An offline measurement uses the threshold and changed pixels of the real assertion. */
+data class ScreenshotMeasurement(
+    val matched: Boolean,
+    val matchPercent: Double,
+    val differentPixels: Long,
+    val mask: BufferedImage?,
+)
+
+fun measureScreenshot(
+    expected: BufferedImage,
+    actual: BufferedImage,
+    threshold: Double,
+    includeMask: Boolean = false,
+): ScreenshotMeasurement {
+    require(threshold in 0.0..100.0)
+    require(expected.width == actual.width && expected.height == actual.height)
+    val mask = if (includeMask) BufferedImage(expected.width, expected.height, BufferedImage.TYPE_BYTE_BINARY) else null
+    var count = 0L
+    val result = ScreenshotMatch.evaluate(expected, actual, threshold) { x, y ->
+        count++
+        mask?.raster?.setSample(x, y, 0, 1)
+    }
+    val percent = when (result) {
+        is ScreenshotMatch.Result.Match -> result.matchPercent
+        is ScreenshotMatch.Result.Mismatch -> result.matchPercent
+        is ScreenshotMatch.Result.SizeMismatch -> error("Inconsistent screenshot dimensions")
+    }
+    return ScreenshotMeasurement(result is ScreenshotMatch.Result.Match, percent, count, mask)
+}
+
 /**
  * Single source of truth for screenshot comparison: owns both the
  * pass/fail decision *and* the "current %" that gets reported back to the
@@ -62,6 +92,7 @@ internal object ScreenshotMatch {
         actual: BufferedImage,
         thresholdPercentage: Double,
         pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
+        onDifference: ((Int, Int) -> Unit)? = null,
     ): Result {
         if (expected.width != actual.width || expected.height != actual.height) {
             return Result.SizeMismatch(
@@ -72,7 +103,7 @@ internal object ScreenshotMatch {
             )
         }
 
-        val matchPct = matchPercentage(expected, actual, pixelToleranceLevel)
+        val matchPct = matchPercentage(expected, actual, pixelToleranceLevel, onDifference)
         return if (matchPct >= thresholdPercentage) Result.Match(matchPct) else Result.Mismatch(matchPct)
     }
 
@@ -85,6 +116,7 @@ internal object ScreenshotMatch {
         expected: BufferedImage,
         actual: BufferedImage,
         pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
+        onDifference: ((Int, Int) -> Unit)? = null,
     ): Double {
         require(expected.width == actual.width && expected.height == actual.height) {
             "matchPercentage requires images of the same size: " +
@@ -97,7 +129,10 @@ internal object ScreenshotMatch {
         if (totalPixels == 0L) return 100.0
 
         var differing = 0L
-        forEachDifference(expected, actual, pixelToleranceLevel) { _, _ -> differing++ }
+        forEachDifference(expected, actual, pixelToleranceLevel) { x, y ->
+            differing++
+            onDifference?.invoke(x, y)
+        }
         return 100.0 - (differing.toDouble() / totalPixels) * 100.0
     }
 
