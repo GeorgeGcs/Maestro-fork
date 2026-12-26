@@ -23,6 +23,9 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
 
+class HarmonyOSLayoutRpcUnavailable(val reason: String) :
+    HdcException("Required UITest layout RPC unavailable: $reason")
+
 class HarmonyOSCommandException(
     message: String,
     val stdout: String,
@@ -85,7 +88,7 @@ class HdcHarmonyOSDevice(
         layoutChannel = forward.port?.let(::LoopbackLayoutChannel)
         logLayoutBackend()
         if (requireLayoutRpc && layoutChannel == null) {
-            throw HdcException("Required UITest layout RPC unavailable: $layoutReason")
+            throw HarmonyOSLayoutRpcUnavailable(layoutReason)
         }
     }
 

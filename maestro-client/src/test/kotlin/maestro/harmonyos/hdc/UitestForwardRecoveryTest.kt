@@ -11,7 +11,7 @@ import java.util.UUID
 
 class UitestForwardRecoveryTest {
     @TempDir lateinit var directory: Path
-    private val device = "fixture-device"
+    private var device = "fixture-device"
     private val timeout = Duration.ofSeconds(2)
     private val path get() = directory.resolve("recovery.json")
 
@@ -81,9 +81,69 @@ class UitestForwardRecoveryTest {
         }
     }
 
+    private val proof = """
+        x86_64
+        321 (uitest) S ${List(18) { "0" }.joinToString(" ")} 9876 500
+        321 /system/bin/uitest start-daemon singleness
+        Active Internet connections (only servers)
+        Proto Recv-Q Send-Q Local Address Foreign Address State
+        tcp 0 0 127.0.0.1:8012 0.0.0.0:* LISTEN
+    """.trimIndent()
+
+    @Test fun `emulator binding must name a single local device and an owned daemon generation`() {
+        device = "127.0.0.1:15555"
+        val own = "$device/321/9876"
+        val other = "127.0.0.1:15556/321/9876"
+        for (value in listOf(own + "," + own, other, "$device/3;ls/9876", "$device/0/9876", "host/321/9876", "$own/1")) {
+            assertThat(EmulatorUitestLease.find(device, value)).isNull()
+        }
+        assertThat(EmulatorUitestLease.find("127.0.0.1:65536", "127.0.0.1:65536/321/9876")).isNull()
+        assertThat(EmulatorUitestLease.find("test", "test/321/9876")).isNull()
+        val lease = requireNotNull(EmulatorUitestLease.find(device, "$other,$own"))
+        assertThat(lease.matches(proof)).isTrue()
+        for (changed in listOf(
+            proof.replace("9876", "9999"), proof.replace("start-daemon", "other"),
+            proof.replace("x86_64", "arm64"), proof.replace("127.0.0.1", "0.0.0.0"),
+            proof + "\ntcp6 0 0 :::8012 :::* LISTEN", proof.replace("LISTEN", "CLOSED"),
+        )) assertThat(lease.matches(changed)).isFalse()
+    }
+
+    @Test fun `unverified emulator never forwards and successful recovery removes only the owned TCP pair`() {
+        device = "127.0.0.1:15555"
+        val fixture = ForwardFixture(remote = "tcp:8012")
+        newJournal().use { journal ->
+            val client = fixture.client.withRecoveryJournal(journal)
+            assertThat(client.openAutomaticUitestLayoutForward(device, timeout, "$device/321/9875").reason)
+                .isEqualTo("emulator_lease_unverified")
+            assertThat(fixture.creates).isEqualTo(0)
+            val first = client.openAutomaticUitestLayoutForward(device, timeout, "$device/321/9876")
+            assertThat(first.reason).isEqualTo("automatic_emulator_forward")
+            assertThat(fixture.intentAtCreation).contains("\"emulator\":true")
+            assertThat(fixture.intentAtCreation).contains("\"confirmed\":false")
+        }
+        HarmonyOSRecoveryJournal.open(path).use { journal ->
+            assertThat(journal.recover(fixture.client).state).isEqualTo("complete")
+        }
+        assertThat(fixture.removes).isEqualTo(1)
+        assertThat(fixture.row).isNull()
+    }
+
+    @Test fun `an emulator rule replaced by a Unix rule on the same device is preserved`() {
+        device = "127.0.0.1:15555"
+        val fixture = ForwardFixture(remote = "tcp:8012")
+        newJournal().use { journal ->
+            fixture.client.withRecoveryJournal(journal).openAutomaticUitestLayoutForward(device, timeout, "$device/321/9876")
+            fixture.row = fixture.row!!.replace("tcp:8012", "localabstract:uitest_socket")
+            journal.seal()
+            assertThat(journal.recover(fixture.client).state).isEqualTo("complete")
+        }
+        assertThat(fixture.removes).isEqualTo(0)
+    }
+
     private fun newJournal() = HarmonyOSRecoveryJournal.create(path, device, UUID.randomUUID().toString())
 
-    private inner class ForwardFixture(private val listening: Boolean = true, private val confirmCreation: Boolean = true) {
+    private inner class ForwardFixture(private val listening: Boolean = true, private val confirmCreation: Boolean = true,
+                                       private val remote: String = "localabstract:uitest_socket") {
         var creates = 0
         var removes = 0
         var port = 0
@@ -92,22 +152,23 @@ class UitestForwardRecoveryTest {
         var malformedList = false
         val client = HdcClient("fixture", HdcCommandRunner { command, _ ->
             val output = when {
+                command.last().startsWith("uname -m && cat /proc/321/stat") -> proof
                 command.drop(1) == listOf("-t", device, "shell", "cat /proc/net/unix") ->
                     "Num RefCount Protocol Flags Type St Inode Path" +
                         if (listening) "\n0: 00000002 0 10000 1 1 1234 @uitest_socket" else ""
                 command.drop(1) == listOf("fport", "ls") -> if (malformedList) "unrecognized" else row ?: "[Empty]"
                 command.take(5) == listOf("fixture", "-t", device, "fport", "rm") -> {
-                    check(command.drop(5) == listOf("tcp:$port", "localabstract:uitest_socket"))
+                    check(command.drop(5) == listOf("tcp:$port", remote))
                     removes++
                     row = null
                     "Remove forward ruler success"
                 }
                 command.take(4) == listOf("fixture", "-t", device, "fport") -> {
-                    check(command.last() == "localabstract:uitest_socket")
+                    check(command.last() == remote)
                     intentAtCreation = Files.readString(path)
                     creates++
                     port = command[4].removePrefix("tcp:").toInt()
-                    row = "$device tcp:$port localabstract:uitest_socket [Forward]"
+                    row = "$device tcp:$port $remote [Forward]"
                     if (confirmCreation) "Forwardport result:OK" else "unconfirmed"
                 }
                 else -> error("Unexpected HDC arguments: $command")

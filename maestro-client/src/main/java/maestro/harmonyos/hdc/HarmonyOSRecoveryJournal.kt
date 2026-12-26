@@ -81,7 +81,12 @@ class HarmonyOSRecoveryJournal private constructor(
         var returned: Boolean = false,
         var stopped: Boolean = false,
     )
-    data class LayoutForward(val port: Int, val confirmed: Boolean)
+    data class LayoutForward(
+        val port: Int,
+        val confirmed: Boolean,
+        @get:JsonInclude(JsonInclude.Include.NON_NULL)
+        val emulator: Boolean? = null, // Unix forwards keep their original two-field journal format.
+    )
 
     data class State(
         val version: Int = 1,
@@ -98,18 +103,20 @@ class HarmonyOSRecoveryJournal private constructor(
         var layoutForward: LayoutForward? = null,
     )
 
-    @Synchronized internal fun registerLayoutForward(port: Int) {
+    @Synchronized internal fun registerLayoutForward(port: Int, emulator: Boolean = false) {
+        require(!emulator || EmulatorUitestLease.localTarget(deviceId))
         requireDispatch()
         require(port in 1024..65535)
         check(state.layoutForward == null) { "A UITest forward was already registered for this session." }
-        state.layoutForward = LayoutForward(port, confirmed = false)
+        state.layoutForward = LayoutForward(port, confirmed = false, emulator = true.takeIf { emulator })
         persist()
     }
 
     @Synchronized internal fun confirmLayoutForward(port: Int) {
         requireDispatch()
-        check(state.layoutForward == LayoutForward(port, confirmed = false)) { "The UITest forward was not registered." }
-        state.layoutForward = LayoutForward(port, confirmed = true)
+        val intent = state.layoutForward
+        check(intent != null && intent.port == port && !intent.confirmed) { "The UITest forward was not registered." }
+        state.layoutForward = intent.copy(confirmed = true)
         persist()
     }
 
@@ -374,7 +381,7 @@ class HarmonyOSRecoveryJournal private constructor(
         if (state.hostCalls.any { !it.stopped }) return report()
         if (cleanupForward) state.layoutForward?.let { forward ->
             try {
-                hdc.recoverUitestLayoutForward(this, forward.port, forward.confirmed, ::remaining)
+                hdc.recoverUitestLayoutForward(this, forward, ::remaining)
                 state.layoutForward = null
                 persist()
             } catch (error: Exception) {
@@ -601,7 +608,13 @@ class HarmonyOSRecoveryJournal private constructor(
             val required = setOf("version", "deviceId", "ownerId", "generation", "remoteRoot", "sealed", "rootRemoved", "operations", "temporaryFiles", "hostCalls")
             fields(tree, if (tree.has("layoutForward")) required + "layoutForward" else required)
             tree.get("layoutForward")?.let { forward ->
-                fields(forward, setOf("port", "confirmed"))
+                val keys = setOf("port", "confirmed")
+                fields(forward, if (forward.has("emulator")) keys + "emulator" else keys)
+                forward.get("emulator")?.let {
+                    require(it.isBoolean && it.booleanValue() && EmulatorUitestLease.localTarget(tree["deviceId"].asText())) {
+                        "Unexpected UITest emulator endpoint."
+                    }
+                }
                 require(forward["port"].isIntegralNumber && forward["port"].canConvertToInt() && forward["port"].intValue() in 1024..65535)
                 booleans(forward, "confirmed")
             }

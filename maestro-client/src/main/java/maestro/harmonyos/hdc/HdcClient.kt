@@ -101,7 +101,9 @@ class HdcClient(
     internal data class LayoutForward(val port: Int?, val reason: String)
 
     /** Uses a running UITest service; creating a transport never starts or replaces a device daemon. */
-    internal fun openAutomaticUitestLayoutForward(deviceId: String, timeout: Duration): LayoutForward {
+    internal fun openAutomaticUitestLayoutForward(
+        deviceId: String, timeout: Duration, leases: String? = System.getenv(EmulatorUitestLease.VARIABLE),
+    ): LayoutForward {
         validateDeviceId(deviceId)
         val journal = recoveryJournal ?: return LayoutForward(null, "session_ownership_unavailable")
         check(journal.deviceId == deviceId) { "UITest forward does not match the session target." }
@@ -111,7 +113,13 @@ class HdcClient(
             if (nanos <= 0) throw HdcTimeoutException(timeout)
             return Duration.ofNanos(nanos)
         }
-        when (probeUitestLayoutListener(deviceId, remaining())) {
+        val lease = EmulatorUitestLease.find(deviceId, leases)
+        val endpoint = if (lease != null) EmulatorUitestLease.ENDPOINT else UITEST_ENDPOINT
+        if (lease != null) {
+            val proof = execute(listOf("-t", deviceId, "shell", lease.observation), remaining(),
+                category = HdcCommandCategory.SERVICE_QUERY)
+            if (proof.stderr.isNotBlank() || !lease.matches(proof.stdout)) return LayoutForward(null, "emulator_lease_unverified")
+        } else when (probeUitestLayoutListener(deviceId, remaining())) {
             false -> return LayoutForward(null, "listener_missing")
             null -> return LayoutForward(null, "listener_unknown")
             true -> Unit
@@ -122,27 +130,30 @@ class HdcClient(
             throw HdcException("No loopback port could be allocated for UITest.", error)
         }
         if (portRows(listForwards(remaining()), port).isNotEmpty()) return LayoutForward(null, "host_port_in_use")
-        journal.registerLayoutForward(port)
-        val created = execute(listOf("-t", deviceId, "fport", "tcp:$port", UITEST_ENDPOINT), remaining(), trackHost = true,
+        journal.registerLayoutForward(port, emulator = lease != null)
+        val created = execute(listOf("-t", deviceId, "fport", "tcp:$port", endpoint), remaining(), trackHost = true,
             category = HdcCommandCategory.LAYOUT_FORWARD_CREATE)
         if (created.stderr.isNotBlank() || created.stdout.trim().removeSuffix(".") != "Forwardport result:OK") {
             throw HdcException("HDC did not confirm creation of the UITest forward.")
         }
         journal.confirmLayoutForward(port)
-        return if (hasUitestLayoutForward(deviceId, port, remaining())) LayoutForward(port, "automatic_forward")
-        else LayoutForward(null, "forward_unverified")
+        if (!matchesForward(listForwards(remaining()), deviceId, port, endpoint)) return LayoutForward(null, "forward_unverified")
+        return LayoutForward(port, if (lease != null) "automatic_emulator_forward" else "automatic_forward")
     }
 
     /** Reconcile only the registered local port. An exact but unconfirmed rule needs operator review. */
-    internal fun recoverUitestLayoutForward(journal: HarmonyOSRecoveryJournal, port: Int, confirmed: Boolean,
-                                             remaining: () -> Duration) {
+    internal fun recoverUitestLayoutForward(
+        journal: HarmonyOSRecoveryJournal, forward: HarmonyOSRecoveryJournal.LayoutForward, remaining: () -> Duration,
+    ) {
+        val endpoint = if (forward.emulator == true) EmulatorUitestLease.ENDPOINT else UITEST_ENDPOINT
+        val port = forward.port
         val deviceId = journal.deviceId
         val before = listForwards(remaining())
-        val expected = listOf(deviceId, "tcp:$port", UITEST_ENDPOINT, "[Forward]")
+        val expected = listOf(deviceId, "tcp:$port", endpoint, "[Forward]")
         val rows = portRows(before, port)
         if (expected !in rows) return
-        if (!confirmed || rows != listOf(expected)) throw HdcException("UITest forward ownership could not be confirmed.")
-        execute(listOf("-t", deviceId, "fport", "rm", "tcp:$port", UITEST_ENDPOINT), remaining(),
+        if (!forward.confirmed || rows != listOf(expected)) throw HdcException("UITest forward ownership could not be confirmed.")
+        execute(listOf("-t", deviceId, "fport", "rm", "tcp:$port", endpoint), remaining(),
             journal = journal, trackHost = true, allowSealed = true, category = HdcCommandCategory.LAYOUT_FORWARD_REMOVE)
         if (expected in portRows(listForwards(remaining()), port)) throw HdcException("UITest forward removal could not be confirmed.")
     }
