@@ -7,6 +7,26 @@ import java.nio.file.Path
 
 /** A projection of the real planner, not an execution request. Never load code from a report. */
 internal class HarmonyOsFlowImpact(root: Path) {
+    data class StepEntry(
+        val file: String, val ordered: Boolean, val recording: Boolean,
+        val affected: Boolean, val direct: Boolean, val truncated: Boolean,
+        val paths: Set<List<Map<String, Any?>>>,
+    )
+
+    data class Suite(
+        val suite: String, val config: String?, val status: String,
+        val reasons: Set<Map<String, Any>>, val entries: List<StepEntry>, val inputs: List<String>,
+    )
+
+    data class Report(
+        val changed: List<String>, val includeTags: List<String>, val excludeTags: List<String>, val suites: List<Suite>,
+        @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        val git: Map<String, String>? = null,
+    ) {
+        val protocol = "maestro.harmonyos.impact"
+        val schemaVersion = 1
+    }
+
     private val base = root.toAbsolutePath().normalize()
     private val scope = FileAccessScope.under(base)
 
@@ -29,7 +49,9 @@ internal class HarmonyOsFlowImpact(root: Path) {
     fun plan(
         suites: List<Path>, changes: List<Path>, include: List<String> = emptyList(),
         exclude: List<String> = emptyList(), config: Path? = null,
-    ): Map<String, Any> {
+        git: GitChanges? = null,
+    ): Report {
+        require(git == null || git.files == changes)
         require(suites.size in 1..32 && changes.size <= 200 && (config == null || suites.size == 1))
         val roots = suites.map(::input).distinct()
         val changed = changes.map(::input).toSet()
@@ -42,7 +64,7 @@ internal class HarmonyOsFlowImpact(root: Path) {
         val groups = roots.map { directory ->
             val reader = HarmonyOsFlowSources(scope)
             val check = FlowCheckReport()
-            val entries = mutableListOf<Map<String, Any>>()
+            val entries = mutableListOf<StepEntry>()
             val notes = linkedSetOf<Map<String, Any>>()
             var selectedConfig: Path? = explicit
             fun note(code: String, file: Path, line: Int? = null) {
@@ -106,17 +128,9 @@ internal class HarmonyOsFlowImpact(root: Path) {
                 1 -> "blocked"
                 else -> if (notes.isEmpty()) "exact" else "full"
             }
-            mapOf(
-                "suite" to relative(directory), "config" to selectedConfig?.let(::relative),
-                "status" to status, "reasons" to notes, "entries" to entries,
-                "inputs" to inputs.map(::relative),
-            )
+            Suite(relative(directory), selectedConfig?.let(::relative), status, notes, entries, inputs.map(::relative))
         }
-        return linkedMapOf(
-            "protocol" to "maestro.harmonyos.impact", "schemaVersion" to 1,
-            "changed" to changed.map(::relative), "includeTags" to include, "excludeTags" to exclude,
-            "suites" to groups,
-        )
+        return Report(changed.map(::relative), include, exclude, groups, git?.revisions)
     }
 
     private inner class Entry(
@@ -145,9 +159,8 @@ internal class HarmonyOsFlowImpact(root: Path) {
             }
         }
 
-        fun document(ordered: Boolean): Map<String, Any> = mapOf(
-            "file" to relative(file), "ordered" to ordered, "recording" to recording,
-            "affected" to (direct || paths.isNotEmpty()), "direct" to direct, "paths" to paths, "truncated" to truncated,
+        fun document(ordered: Boolean) = StepEntry(
+            relative(file), ordered, recording, direct || paths.isNotEmpty(), direct, truncated, paths,
         )
     }
 

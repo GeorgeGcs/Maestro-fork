@@ -2,6 +2,8 @@ package maestro.cli.command
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import maestro.cli.harmonyos.HarmonyOsBridgeStdout
+import maestro.cli.harmonyos.GitInputError
+import maestro.cli.harmonyos.HarmonyOsGitChanges
 import maestro.cli.harmonyos.HarmonyOsFlowImpact
 import picocli.CommandLine
 import java.nio.file.Path
@@ -21,6 +23,9 @@ class HarmonyOsImpactCommand : Callable<Int> {
     @CommandLine.Option(names = ["--changed"], arity = "1", description = ["Changed input (repeatable). Omit to list all entries."])
     private var changed: List<Path> = emptyList()
 
+    @CommandLine.Option(names = ["--changed-since"], description = ["Include working tree changes since a local Git merge base. Cannot be combined with --changed."])
+    private var since: String? = null
+
     @CommandLine.Option(names = ["--config"], description = ["Override workspace configuration for a single suite."])
     private var config: Path? = null
 
@@ -32,7 +37,12 @@ class HarmonyOsImpactCommand : Callable<Int> {
 
     override fun call(): Int {
         val result = try {
-            HarmonyOsFlowImpact(root).plan(suites, changed, include, exclude, config)
+            if (since != null && changed.isNotEmpty()) throw GitInputError("Choose --changed or --changed-since.")
+            val git = since?.let { HarmonyOsGitChanges.read(root, it) }
+            HarmonyOsFlowImpact(root).plan(suites, git?.files ?: changed, include, exclude, config, git)
+        } catch (e: GitInputError) {
+            System.err.println(e.message)
+            return 2
         } catch (e: Exception) {
             System.err.println("Cannot inspect these inputs. Check the workspace boundary, paths and limits (${e.javaClass.simpleName}).")
             return 2
@@ -47,7 +57,7 @@ class HarmonyOsImpactCommand : Callable<Int> {
             write('\n'.code)
             flush()
         }
-        val states = (result.getValue("suites") as List<*>).map { (it as Map<*, *>)["status"] }
+        val states = result.suites.map { it.status }
         return when {
             "error" in states -> 2
             "blocked" in states -> 1
