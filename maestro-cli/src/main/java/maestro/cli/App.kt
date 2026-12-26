@@ -35,6 +35,7 @@ import maestro.cli.command.HarmonyOsDevicePoolCommand
 import maestro.cli.command.HarmonyOsFlowInputsCommand
 import maestro.cli.command.HarmonyOsCalibrateCommand
 import maestro.cli.command.HarmonyOsImpactCommand
+import maestro.cli.command.HarmonyOsPlanCommand
 import maestro.cli.command.HarmonyOsPrepareAppCommand
 import maestro.cli.command.HarmonyOsRecoveryCommand
 import maestro.cli.command.HarmonyOsCleanupRecoveryCommand
@@ -92,6 +93,7 @@ import kotlin.system.exitProcess
         HarmonyOsDevicePoolCommand::class,
         HarmonyOsFlowInputsCommand::class,
         HarmonyOsImpactCommand::class,
+        HarmonyOsPlanCommand::class,
         HarmonyOsCalibrateCommand::class,
         HarmonyOsPrepareAppCommand::class,
         HarmonyOsRecoveryCommand::class,
@@ -159,7 +161,7 @@ private fun printVersion() {
 // A device name, env value or path can itself be "harmonyos-check". Let the CLI parser decide
 // which subcommand owns the invocation, including malformed options on the offline command.
 internal fun isOfflineFlowCheck(args: Array<String>): Boolean {
-    val offline = setOf("harmonyos-check", "harmonyos-impact", "harmonyos-calibrate", "harmonyos-flow-inputs")
+    val offline = setOf("harmonyos-check", "harmonyos-impact", "harmonyos-plan", "harmonyos-calibrate", "harmonyos-flow-inputs")
     if (args.none { it in offline }) return false
     val cli = CommandLine(App()).setExpandAtFiles(false).setCaseInsensitiveEnumValuesAllowed(true)
     return try {

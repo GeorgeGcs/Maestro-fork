@@ -1,12 +1,14 @@
 package maestro.debuglog
 
 import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.ThreadContext
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.core.Appender
 import org.apache.logging.log4j.core.Filter
 import org.apache.logging.log4j.core.LogEvent
 import org.apache.logging.log4j.core.LoggerContext
 import org.apache.logging.log4j.core.appender.FileAppender
+import org.apache.logging.log4j.core.config.AbstractConfiguration
 import org.apache.logging.log4j.core.config.Configuration
 import org.apache.logging.log4j.core.config.LoggerConfig
 import org.apache.logging.log4j.core.filter.AbstractFilter
@@ -33,7 +35,7 @@ class ScopedLogCapture private constructor(
     @Volatile
     private var closed = false
 
-    override fun close() {
+    override fun close(): Unit = synchronized(Companion) {
         if (closed) return
         closed = true
         val name = appenderName ?: return
@@ -44,7 +46,8 @@ class ScopedLogCapture private constructor(
                 val loggerConfig = config.getLoggerConfig(loggerName)
                 if (loggerConfig.name == loggerName) loggerConfig.removeAppender(name)
             }
-            config.getAppender<Appender>(name)?.stop()
+            if (config is AbstractConfiguration) config.removeAppender(name)
+            else config.getAppender<Appender>(name)?.stop()
             ctx.updateLoggers()
         } catch (e: Exception) {
             logger.warn("Failed to detach scoped log appender '$name'", e)
@@ -58,8 +61,10 @@ class ScopedLogCapture private constructor(
         private val MAESTRO_LOGGERS = listOf("maestro", "MAESTRO")
 
         private val nameCounter = AtomicInteger(0)
+        const val CAPTURE_GROUP = "maestro.capture.group"
 
         /** Attaches a maestro-only appender writing to [logFile]; no-op instance on failure. */
+        @Synchronized
         fun start(logFile: File): ScopedLogCapture {
             return try {
                 logFile.parentFile?.mkdirs()
@@ -78,7 +83,7 @@ class ScopedLogCapture private constructor(
                     .withFileName(logFile.absolutePath)
                     .setLayout(layout)
                     .setConfiguration(config)
-                    .setFilter(MaestroOnlyFilter)
+                    .setFilter(ThreadContext.get(CAPTURE_GROUP)?.let(::GroupFilter) ?: MaestroOnlyFilter)
                     .build()
                 appender.start()
                 config.addAppender(appender)
@@ -104,6 +109,14 @@ class ScopedLogCapture private constructor(
             if (existing.name == loggerName) return existing
             return LoggerConfig(loggerName, existing.level, true).also { config.addLogger(loggerName, it) }
         }
+    }
+
+    // Sibling appenders receive the same LoggerConfig event. Match its captured context, not
+    // thread names, message prefixes or the thread that happens to flush the appender.
+    private class GroupFilter(private val group: String) : AbstractFilter() {
+        override fun filter(event: LogEvent): Filter.Result =
+            if (event.contextData.getValue<String>(CAPTURE_GROUP) == group) MaestroOnlyFilter.filter(event)
+            else Filter.Result.DENY
     }
 
     internal object MaestroOnlyFilter : AbstractFilter() {

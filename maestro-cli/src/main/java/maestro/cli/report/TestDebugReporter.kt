@@ -101,7 +101,8 @@ object TestDebugReporter {
     }
 
     private fun resolveFlowDir(destDir: Path, flowName: String, shardIndex: Int?): Path {
-        val cleanFlow = flowName.replace("/", "_")
+        val cleanFlow = if (shardIndex == null) flowName.replace("/", "_") else
+            flowName.replace(Regex("""[/\\:*?"<>|\p{Cntrl}]"""), "_")
         val shardSuffix = shardIndex?.let { "-shard-${it + 1}" }.orEmpty()
         val base = flowDirBaseName(cleanFlow, shardSuffix)
         var candidate = destDir.resolve(base)

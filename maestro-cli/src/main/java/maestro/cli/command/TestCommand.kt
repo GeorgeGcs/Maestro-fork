@@ -53,6 +53,11 @@ import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.cli.harmonyos.HarmonyOsCliAgentReport
 import maestro.cli.harmonyos.HarmonyOsFlowCheck
 import maestro.cli.harmonyos.HarmonyOsInteractiveRun
+import maestro.cli.harmonyos.GitInputError
+import maestro.cli.harmonyos.HarmonyOsShardPlanner
+import maestro.cli.harmonyos.HarmonyOsShardRunner
+import maestro.cli.harmonyos.ShardSources
+import maestro.cli.harmonyos.ShardDevices
 import maestro.cli.util.CiUtils
 import maestro.cli.util.isPortAvailable
 import maestro.cli.util.EnvUtils
@@ -77,7 +82,10 @@ import org.slf4j.LoggerFactory
 import picocli.CommandLine
 import picocli.CommandLine.Option
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.UUID
 import java.time.LocalDate
 import java.net.ServerSocket
 import java.util.concurrent.Callable
@@ -128,6 +136,18 @@ class TestCommand : Callable<Int> {
         description = ["Run all the tests across N connected devices"],
     )
     private var shardAll: Int? = null
+
+    @Option(names = ["--changed-since"], description = ["HarmonyOS: test the entries affected since a local Git revision."])
+    private var changedSince: String? = null
+
+    @Option(names = ["--shard-history"], description = ["HarmonyOS: distribute work using a prior successful summary.json."])
+    private var shardHistory: File? = null
+
+    @Option(names = ["--shard-affinity"], description = ["HarmonyOS: pin Flow paths to 1-based device positions with a JSON object."])
+    private var shardAffinity: File? = null
+
+    @Option(names = ["--shard-output"], description = ["HarmonyOS: write batch results and per-device evidence in a new directory."])
+    private var shardOutput: File? = null
 
     @Option(names = ["-c", "--continuous"])
     private var continuous: Boolean = false
@@ -271,9 +291,13 @@ class TestCommand : Callable<Int> {
     override fun call(): Int {
         // Even read-only HDC discovery must follow the complete offline check. Keep the real
         // execution planner's eager input validation for references deferred by inspection.
+        val hasBatchOption = changedSince != null || shardHistory != null || shardAffinity != null || shardOutput != null
+        @Suppress("DEPRECATION")
+        val collectSources = hasBatchOption || shardSplit != null || shardAll != null || legacyShardCount != null
+        val sources = if (isHarmonyOs() && collectSources) ShardSources() else null
         val checkedPlan = if (isHarmonyOs()) {
             val input = flowFiles.map { it.toPath().toAbsolutePath() }.toSet()
-            val check = HarmonyOsFlowCheck.checkInputs(input, includeTags, excludeTags, configFile?.toPath())
+            val check = HarmonyOsFlowCheck.checkInputs(input, includeTags, excludeTags, configFile?.toPath(), sources)
             var plan: ExecutionPlan? = null
             if (check.exitCode == 0) check.guard(input.first()) { plan = executionPlan() }
             if (check.exitCode != 0) {
@@ -289,6 +313,20 @@ class TestCommand : Callable<Int> {
             if (check.deferred) System.err.println(check.text())
             checkNotNull(plan)
         } else null
+        if (checkedPlan != null) {
+            @Suppress("DEPRECATION")
+            val count = HarmonyOsShardPlanner.validateCounts(shardSplit, shardAll, legacyShardCount)
+            if (count > 1 || hasBatchOption) {
+                return try {
+                    runHarmonyBatch(checkedPlan, count, checkNotNull(sources))
+                } catch (e: GitInputError) {
+                    System.err.println(e.message)
+                    2
+                }
+            }
+        } else if (hasBatchOption) {
+            throw CliError("--changed-since, --shard-affinity, --shard-history and --shard-output require --platform harmonyos.")
+        }
         val agentRoot = harmonyOsAgentOutput ?: return executeTests(checkedPlan)
         if (!isHarmonyOs()) throw CliError("--harmonyos-agent-output requires --platform harmonyos.")
         // Resolve an automatic target through read-only discovery before registration.
@@ -332,6 +370,47 @@ class TestCommand : Callable<Int> {
             }
             throw error
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun runHarmonyBatch(checkedPlan: ExecutionPlan, count: Int, sources: ShardSources): Int {
+        validateHarmonyOptions()
+        if (continuous || analyze || flattenDebugOutput || harmonyOsAgentOutput != null ||
+            harmonyOsRunId != null || harmonyOsAttemptId != null || harmonyOsAttemptNo != 1 ||
+            System.getenv("MAESTRO_HARMONYOS_INTERACTIVE") == "1") {
+            throw CliError("HarmonyOS batches need a finite test with separate output per device. Remove interactive, " +
+                "agent, --continuous, --analyze and --flatten-debug-output options.")
+        }
+        if (count > 1 && listOf("LAYOUT_RPC_PORT", "LAYOUT_RPC_DEVICE", "ARKWEB_PORT")
+                .any { !System.getenv("MAESTRO_HARMONYOS_$it").isNullOrBlank() }) {
+            throw CliError("Use automatic device-specific RPC and ArkWeb forwards for parallel runs.")
+        }
+        if (deviceId != null && parent?.deviceId != null && deviceId != parent?.deviceId) {
+            throw CliError("Conflicting --device lists. Specify the ordered targets once.")
+        }
+        val inputs = flowFiles.map { it.toPath().toAbsolutePath().normalize() }.toSet()
+        val schedule = HarmonyOsShardPlanner.plan(
+            checkedPlan, inputs, shardSplit ?: legacyShardCount, shardAll, shardHistory?.toPath(), changedSince,
+            includeTags, excludeTags, configFile?.toPath()?.toAbsolutePath()?.normalize(), affinity = shardAffinity?.toPath(), sources = sources,
+        )
+        if (schedule.report.selected == 0) {
+            System.err.println("No affected Flows. No device was contacted. Use harmonyos-plan to handle empty selections in CI.")
+            return 2
+        }
+        val destination = output?.toPath()?.toAbsolutePath()?.normalize()
+        val requested = shardOutput?.toPath()?.toAbsolutePath()?.normalize()
+        if (requested != null && Files.exists(requested, NOFOLLOW_LINKS)) throw CliError("Choose a new --shard-output directory.")
+        if (destination != null && (Files.exists(destination, NOFOLLOW_LINKS) ||
+                requested != null && (destination.startsWith(requested) || requested.startsWith(destination)))) {
+            throw CliError("Choose a new --output file outside --shard-output. Each batch already includes junit.xml.")
+        }
+        if (requested != null && testOutputDir != null) throw CliError("Choose --shard-output or --test-output-dir, not both.")
+        val targets = ShardDevices.selected(deviceId ?: parent?.deviceId, count)
+        TestDebugReporter.install(debugOutput, false, parent?.verbose == true)
+        TestDebugReporter.updateTestOutputDir(resolveTestOutputDir(checkedPlan))
+        val root = requested ?: TestDebugReporter.getDebugOutputPath().toAbsolutePath().normalize().resolve("batch-" + UUID.randomUUID())
+        val reportFormat = if (destination != null && format == ReportFormat.NOOP) ReportFormat.JUNIT else format
+        return HarmonyOsShardRunner(schedule, targets, root, env, reportFormat, testSuiteName, destination).run()
     }
 
     private fun executionPlan(): ExecutionPlan = WorkspaceExecutionPlanner.plan(
@@ -438,7 +517,7 @@ class TestCommand : Callable<Int> {
     private fun isHarmonyOs(): Boolean =
         (platform ?: parent?.platform)?.let { Platform.fromString(it) } == Platform.HARMONYOS
 
-    private fun getHarmonyOsDeviceIds(plan: ExecutionPlan): List<String> {
+    private fun validateHarmonyOptions() {
         HarmonyOsSessionSupport.validateOptions(
             host = parent?.host,
             port = parent?.port,
@@ -447,6 +526,10 @@ class TestCommand : Callable<Int> {
             isHeadless = headless,
             screenSize = screenSize,
         )
+    }
+
+    private fun getHarmonyOsDeviceIds(plan: ExecutionPlan): List<String> {
+        validateHarmonyOptions()
         return HarmonyOsSessionSupport.selectTestDeviceIds(
             requestedIds = getPassedOptionsDeviceIds(plan),
             shards = shardSplit ?: shardAll ?: 1,

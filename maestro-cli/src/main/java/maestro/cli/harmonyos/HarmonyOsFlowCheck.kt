@@ -41,6 +41,7 @@ object HarmonyOsFlowCheck {
         include: List<String> = emptyList(),
         exclude: List<String> = emptyList(),
         config: Path? = null,
+        track: ShardSources? = null,
     ): FlowCheckReport {
         val roots = input.map { it.toAbsolutePath().normalize() }.toSet()
         val report = FlowCheckReport()
@@ -51,7 +52,8 @@ object HarmonyOsFlowCheck {
                 if (report.exhausted) return
                 // Each top-level Flow has its own generated screenshot namespace.
                 report.guard(file) {
-                    FlowInspector(report, scope, inputsOnly, reader.workspaceNames).visit(reader.read(file), file)
+                    val observer = if (inputsOnly) null else track?.observer(file)
+                    FlowInspector(report, scope, inputsOnly, reader.workspaceNames, observer).visit(reader.read(file), file)
                 }
             }
             val selected = reader.select(roots, include, exclude, config?.toAbsolutePath()?.normalize()) {

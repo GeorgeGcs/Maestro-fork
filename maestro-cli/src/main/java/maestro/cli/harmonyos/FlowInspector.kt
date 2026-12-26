@@ -47,6 +47,7 @@ internal data class FlowReference(
 internal interface FlowObserver {
     fun reference(chain: List<FlowReference>)
     fun recording()
+    fun unresolvedInput() = Unit
 }
 
 /** Inspect command models in execution order, including hooks. Never evaluate an expression
@@ -110,6 +111,7 @@ internal class FlowInspector(
             var childChain = chain
             fun reference(value: String, kind: String, anchor: Path = origin.parent): Path? {
                 if (value.hasExpression()) {
+                    observer?.unresolvedInput()
                     issue("DYNAMIC_REFERENCE", "The $kind path depends on an expression. Check it at runtime.", true)
                     return null
                 }
@@ -127,6 +129,7 @@ internal class FlowInspector(
                     ((dynamicCapture && value.endsWith(".png", ignoreCase = true)) || Path.of(value).normalize() in generated)) {
                     issue("RUNTIME_SCREENSHOT", "An earlier takeScreenshot may provide $value. Check it at runtime.", true)
                 } else {
+                    observer?.unresolvedInput()
                     issue("MISSING_${kind.uppercase()}", "Missing $kind file: $path.")
                 }
                 return null

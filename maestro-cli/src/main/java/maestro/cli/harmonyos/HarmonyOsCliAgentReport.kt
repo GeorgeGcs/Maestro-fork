@@ -131,6 +131,10 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
         return null
     }
 
+    internal fun recordShardManifest() {
+        attempt.recordManifest(directory.resolve("shard-manifest.json"))
+    }
+
     fun junit(path: Path) {
         if (!Files.isRegularFile(path)) return
         val archived = directory.resolve("junit.xml")
