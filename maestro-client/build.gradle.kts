@@ -1,9 +1,7 @@
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 
 plugins {
-    id("maven-publish")
     alias(libs.plugins.kotlin.jvm)
-    alias(libs.plugins.mavenPublish)
     alias(libs.plugins.protobuf)
     alias(libs.plugins.detekt)
 }
@@ -60,6 +58,7 @@ dependencies {
     api(libs.grpc.kotlin.stub)
     api(libs.grpc.stub)
     api(libs.grpc.netty)
+    api(platform(libs.netty.bom))
     api(libs.grpc.protobuf)
     api(libs.grpc.okhttp)
     api(libs.google.protobuf.kotlin)
@@ -112,11 +111,6 @@ tasks.named("compileKotlin", KotlinCompilationTask::class.java) {
     compilerOptions {
         freeCompilerArgs.addAll("-Xjdk-release=17")
     }
-}
-
-mavenPublishing {
-    publishToMavenCentral(true)
-    signAllPublications()
 }
 
 tasks.named<Test>("test") {

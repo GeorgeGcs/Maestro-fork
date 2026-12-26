@@ -299,26 +299,74 @@ object Filters {
         }
     }
 
+    /** Asks the browser on every call. Prefer the [OnDeviceQueries] overload. */
     fun css(maestro: Maestro, cssSelector: String): ElementFilter {
-        return { nodes ->
-            // The synchronous selector starts another coroutine before dispatching the lookup to IO.
-            val tapScope = ArkWebLoopback.cssTapScope
-            val lookupContext = tapScope.get()?.let { tapScope.asContextElement(it) } ?: EmptyCoroutineContext
-            val matchingNodes = runBlocking(lookupContext) { maestro.findElementsByOnDeviceQuery(
-                timeoutMs = 5000,
-                query = OnDeviceElementQuery.Css(css = cssSelector),
-                hierarchyNodes = nodes,
-            ) }?.elements?.map { it.treeNode } ?: emptyList()
+        return css(OnDeviceQueries(maestro), cssSelector)
+    }
 
-            // The on-device CSS query traverses only the matched element (no descendants),
-            // whereas `nodes` come from the full hierarchy traversal and therefore carry their
-            // children. Comparing whole TreeNodes (a data class whose equality includes
-            // `children`) would never match any element that wraps other elements. Match on the
-            // node's own identity instead by ignoring `children`; `bounds` keeps this unique.
-            val matchingKeys = matchingNodes.mapTo(HashSet()) { it.copy(children = emptyList()) }
+    fun css(queries: OnDeviceQueries, cssSelector: String): ElementFilter {
+        return { nodes ->
+            val matchingKeys = queries.matchKeys(OnDeviceElementQuery.Css(css = cssSelector), nodes)
             nodes.filter { node ->
                 node.copy(children = emptyList()) in matchingKeys
             }
+        }
+    }
+
+    /**
+     * Asks the device each on-device query (CSS selector) once per [evaluating] block.
+     *
+     * [deepestMatchingElement] and [containsDescendants] call their filter once per node, and
+     * each call would otherwise be a round trip to the device. Answers are dropped when the
+     * block returns, so the next poll sees a fresh page. Not thread-safe.
+     */
+    class OnDeviceQueries(private val maestro: Maestro) {
+
+        private var answers: MutableMap<OnDeviceElementQuery, Set<TreeNode>>? = null
+
+        // Nested filters may pass a single candidate. ArkWeb needs the complete layout
+        // from this poll to verify the WebView and map DOM bounds to native nodes.
+        private var hierarchy: List<TreeNode>? = null
+
+        fun <T> evaluating(nodes: List<TreeNode>? = null, block: () -> T): T {
+            if (answers != null) return block() // Nested call: keep the outer answers.
+
+            hierarchy = nodes
+            answers = mutableMapOf()
+            try {
+                return block()
+            } finally {
+                answers = null
+                hierarchy = null
+            }
+        }
+
+        /**
+         * The matched elements, each without its children. The on-device query returns only
+         * the matched element, while nodes from the hierarchy carry their descendants, and
+         * TreeNode equality includes `children`. `bounds` keeps a childless node unique.
+         */
+        fun matchKeys(query: OnDeviceElementQuery, candidates: List<TreeNode> = emptyList()): Set<TreeNode> {
+            val nodes = hierarchy ?: candidates
+            return answers?.getOrPut(query) { ask(query, nodes) } ?: ask(query, nodes)
+        }
+
+        private fun ask(query: OnDeviceElementQuery, nodes: List<TreeNode>): Set<TreeNode> {
+            // Carry the tap guard across runBlocking and the IO dispatcher.
+            val tapScope = ArkWebLoopback.cssTapScope
+            val lookupContext = tapScope.get()?.let { tapScope.asContextElement(it) } ?: EmptyCoroutineContext
+            val elements = runBlocking(lookupContext) {
+                maestro.findElementsByOnDeviceQuery(
+                    timeoutMs = ON_DEVICE_QUERY_TIMEOUT_MS,
+                    query = query,
+                    hierarchyNodes = nodes,
+                )
+            }?.elements ?: emptyList()
+            return elements.mapTo(HashSet()) { it.treeNode.copy(children = emptyList()) }
+        }
+
+        private companion object {
+            const val ON_DEVICE_QUERY_TIMEOUT_MS = 5000L
         }
     }
 

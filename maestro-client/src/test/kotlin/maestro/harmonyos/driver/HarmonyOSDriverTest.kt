@@ -39,7 +39,10 @@ class HarmonyOSDriverTest {
         val first = maestro.withCssTapScope(".action") {
             val step = checkNotNull(scope.get())
             assertThat(withContext(Dispatchers.IO) { scope.get() }).isSameInstanceAs(step)
-            device.onCssQuery = { assertThat(scope.get()).isSameInstanceAs(step) }
+            device.onCssQuery = {
+                assertThat(scope.get()).isSameInstanceAs(step)
+                emptyList()
+            }
             Filters.css(maestro, ".action")(emptyList())
             step
         }
@@ -53,6 +56,45 @@ class HarmonyOSDriverTest {
         }
         maestro.withCssTapScope(null) { assertThat(scope.get()).isNull() }
         driver.close()
+    }
+
+    @Test fun `nested CSS filters share the full poll layout and never carry a match into another poll`() = runBlocking {
+        val device = Device()
+        val driver = driver(device)
+        val maestro = Maestro(driver)
+        val queries = Filters.OnDeviceQueries(maestro)
+        val filter = Filters.css(queries, ".action")
+        val marker = TreeNode(mutableMapOf("bounds" to "[0,0][8,8]"))
+        val target = TreeNode(mutableMapOf("bounds" to "[12,20][22,30]"), children = listOf(marker))
+        val hierarchy = listOf(marker, target)
+        var calls = 0
+        driver.open()
+        try {
+            driver.contentDescriptor(false)
+            maestro.withCssTapScope(".action") {
+                val step = checkNotNull(ArkWebLoopback.cssTapScope.get())
+                device.onCssQuery = { nodes ->
+                    assertThat(ArkWebLoopback.cssTapScope.get()).isSameInstanceAs(step)
+                    assertThat(nodes).isSameInstanceAs(hierarchy)
+                    if (++calls == 1) listOf(target.copy(children = emptyList())) else emptyList()
+                }
+                queries.evaluating(hierarchy) {
+                    assertThat(filter(listOf(marker))).isEmpty()
+                    queries.evaluating(listOf(target)) {
+                        assertThat(filter(listOf(target))).containsExactly(target)
+                    }
+                }
+                assertThat(calls).isEqualTo(1)
+                queries.evaluating(hierarchy) {
+                    assertThat(filter(hierarchy)).isEmpty()
+                    assertThat(filter(hierarchy)).isEmpty()
+                }
+                assertThat(calls).isEqualTo(2)
+            }
+            assertThat(ArkWebLoopback.cssTapScope.get()).isNull()
+        } finally {
+            driver.close()
+        }
     }
 
     @Test fun `CSS repeat checks the original target before each physical dispatch`() {
@@ -958,10 +1000,9 @@ class HarmonyOSDriverTest {
     )
 
     private class Device : HarmonyOSDevice {
-        var onCssQuery: () -> Unit = {}
+        var onCssQuery: (List<TreeNode>) -> List<TreeNode> = { emptyList() }
         override fun queryCss(selector: String, timeout: Duration, hierarchyNodes: List<TreeNode>): List<TreeNode> {
-            onCssQuery()
-            return emptyList()
+            return onCssQuery(hierarchyNodes)
         }
         var connections = 0
         var layoutReads = 0

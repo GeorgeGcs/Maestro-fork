@@ -15,8 +15,6 @@ plugins {
     application
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.jreleaser)
-    alias(libs.plugins.shadow)
-    alias(libs.plugins.mavenPublish)
     alias(libs.plugins.kotlin.serialization)
 }
 
@@ -30,9 +28,9 @@ application {
     // Suppresses the Java 24+ "restricted method" warning that Jansi/jline trip when loading
     // their native library. Only takes effect for the generated bin/maestro launcher scripts
     // (i.e. Homebrew, the install.sh distribution zip, and the documented Dockerfile that adds
-    // /opt/maestro/bin to PATH). Users invoking the shadow jar with `java -jar` directly will
-    // still see the warning on Java 24+ and need to pass --enable-native-access=ALL-UNNAMED
-    // themselves; behaviour is otherwise unaffected.
+    // /opt/maestro/bin to PATH). Anyone launching the jars with `java` directly will still see
+    // the warning on Java 24+ unless they pass --enable-native-access=ALL-UNNAMED themselves;
+    // behaviour is otherwise unaffected.
     applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
 }
 
@@ -190,6 +188,7 @@ dependencies {
     implementation(libs.ktor.client.cio)
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.netty)
+    implementation(platform(libs.netty.bom))
     implementation(libs.ktor.server.cors)
     implementation(libs.ktor.server.status.pages)
     implementation(libs.compress4j)
@@ -304,10 +303,10 @@ tasks.register<Exec>("installMcpViewerDeps") {
     workingDir = mcpViewerDir.asFile
     inputs.file(mcpViewerDir.file("package.json"))
     inputs.file(mcpViewerDir.file("package-lock.json"))
-        .optional()
         .withPathSensitivity(PathSensitivity.RELATIVE)
     outputs.dir(mcpViewerDir.dir("node_modules"))
-    commandLine(npmCommand, "install")
+    // Keep the pinned lockfile identical on Windows and POSIX builds.
+    commandLine(npmCommand, "ci")
 }
 
 tasks.register<Exec>("buildMcpViewer") {
@@ -349,6 +348,7 @@ tasks.named("compileKotlin", KotlinCompilationTask::class.java) {
 
 tasks.named<Test>("test") {
     useJUnitPlatform()
+    environment("MAESTRO_CLI_NO_ANALYTICS", "1")
 }
 
 tasks.create("createProperties") {
@@ -386,15 +386,6 @@ tasks.named<Zip>("distZip") {
 
 tasks.named<Tar>("distTar") {
     archiveFileName.set("maestro.tar")
-}
-
-tasks.shadowJar {
-    setProperty("zip64", true)
-}
-
-mavenPublishing {
-    publishToMavenCentral(true)
-    signAllPublications()
 }
 
 jreleaser {
