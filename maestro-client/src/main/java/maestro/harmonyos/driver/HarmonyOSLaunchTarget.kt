@@ -23,6 +23,20 @@ object HarmonyOSBundleMetadata {
         return bundle.takeIf { appId in names && names.all { it == appId } }
     }
 
+    fun installationId(output: String, bundleId: String, version: Long): String {
+        val metadata = requireNotNull(parse(output, bundleId)) { "Could not confirm the installed application." }
+        fun positive(field: String): Long {
+            val value = metadata.path(field)
+            require(value.isIntegralNumber && value.canConvertToLong() && value.longValue() > 0) {
+                "Missing or invalid $field in installed bundle metadata."
+            }
+            return value.longValue()
+        }
+        require(positive("versionCode") == version) { "Installed versionCode does not match the prepared HAP." }
+        val stamp = listOf(bundleId, version, positive("installTime"), positive("updateTime")).joinToString("\n")
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(stamp.toByteArray()))
+    }
+
     private fun parseObject(output: String): JsonNode? {
         val start = output.indexOf('{')
         if (start < 0) return null

@@ -51,6 +51,8 @@ import maestro.cli.runner.resultview.PlainTextResultView
 import maestro.cli.session.MaestroSessionManager
 import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.cli.harmonyos.HarmonyOsCliAgentReport
+import maestro.cli.harmonyos.AgentError
+import maestro.cli.harmonyos.AgentProtocolException
 import maestro.cli.harmonyos.HarmonyOsFlowCheck
 import maestro.cli.harmonyos.HarmonyOsInteractiveRun
 import maestro.cli.harmonyos.GitInputError
@@ -98,6 +100,10 @@ import maestro.device.Platform
     description = ["Test a Flow or set of Flows on a local device or browser (Android, iOS, HarmonyOS, web)"],
 )
 class TestCommand : Callable<Int> {
+
+    @CommandLine.ArgGroup(exclusive = false, multiplicity = "0..1")
+    private var hapPreparation: HarmonyOsHapOptions? = null
+    private var preparedApp: PreparedHarmonyOsApp? = null
 
     @CommandLine.Mixin
     var disableANSIMixin: DisableAnsiMixin? = null
@@ -289,6 +295,14 @@ class TestCommand : Callable<Int> {
     }
   
     override fun call(): Int {
+        if (hapPreparation != null) {
+            if (!isHarmonyOs() || (deviceId ?: parent?.deviceId).isNullOrBlank() || continuous || analyze) {
+                throw CliError("Preparing a HAP requires --platform harmonyos, explicit --device targets and a finite test.")
+            }
+            if (deviceId != null && parent?.deviceId != null && deviceId != parent?.deviceId) {
+                throw CliError("Conflicting --device options. Specify the target once.")
+            }
+        }
         // Even read-only HDC discovery must follow the complete offline check. Keep the real
         // execution planner's eager input validation for references deferred by inspection.
         val hasBatchOption = changedSince != null || shardHistory != null || shardAffinity != null || shardOutput != null
@@ -410,7 +424,7 @@ class TestCommand : Callable<Int> {
         TestDebugReporter.updateTestOutputDir(resolveTestOutputDir(checkedPlan))
         val root = requested ?: TestDebugReporter.getDebugOutputPath().toAbsolutePath().normalize().resolve("batch-" + UUID.randomUUID())
         val reportFormat = if (destination != null && format == ReportFormat.NOOP) ReportFormat.JUNIT else format
-        return HarmonyOsShardRunner(schedule, targets, root, env, reportFormat, testSuiteName, destination).run()
+        return HarmonyOsShardRunner(schedule, targets, root, env, reportFormat, testSuiteName, destination, hapPreparation).run()
     }
 
     private fun executionPlan(): ExecutionPlan = WorkspaceExecutionPlanner.plan(
@@ -562,7 +576,29 @@ class TestCommand : Callable<Int> {
         }
 
         val deviceIds = if (isHarmonyOs()) {
-            getHarmonyOsDeviceIds(plan)
+            val selected = getHarmonyOsDeviceIds(plan)
+            hapPreparation?.let { options ->
+                val report = harmonyOsAgentReport
+                try {
+                    preparedApp = options.prepare(selected, plan.sequence.flows + plan.flowsToRun, env,
+                        checkStop = { report?.checkStop() })
+                } catch (cancelled: PreparationCancelled) {
+                    if (report == null) throw cancelled.original
+                    report.failed(cancelled.original)
+                    report.interactive?.markReleased()
+                    return@runBlocking 1
+                } catch (error: PreparationRejected) {
+                    if (!error.cleaned || report == null) throw CliError(error.message.orEmpty()).also { it.initCause(error) }
+                    // The installation has its own confirmed teardown. No test session was opened.
+                    report.failed(AgentProtocolException(if (error.invalidInput)
+                        AgentError("invalid_input", "HAP_INPUT_INVALID", error.message.orEmpty())
+                    else AgentError("environment", "HAP_PREPARATION_FAILED", error.message.orEmpty())))
+                    report.interactive?.markReleased()
+                    System.err.println(error.message)
+                    return@runBlocking 1
+                }
+            }
+            selected
         } else {
             val connectedDevices = DeviceService.listConnectedDevices(
                 includeWeb = includeWeb,
@@ -694,6 +730,17 @@ class TestCommand : Callable<Int> {
             val report = harmonyOsAgentReport
             val driver = maestro.driver as? HarmonyOSDriver
             val interactive = report?.interactive
+            preparedApp?.let { app ->
+                try {
+                    app.verify(deviceId, checkNotNull(driver))
+                } catch (error: Exception) {
+                    if (error is InterruptedException || Thread.currentThread().isInterrupted) throw error
+                    report?.failed(AgentProtocolException(AgentError("environment", "HAP_RECHECK_FAILED",
+                        "Unable to verify the prepared application. No Flow was started.")))
+                    System.err.println("HAP verification failed: ${error.message}")
+                    return@newSession Triple(0, 1, null)
+                }
+            }
             if (interactive != null && driver != null) {
                 driver.startFramePreview(interactive::wantsPreview, interactive::preview)
             }

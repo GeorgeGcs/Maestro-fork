@@ -292,6 +292,14 @@ class HarmonyOSDriver(
         query { device.installHap(hap, replace, config.commandTimeout) }
     }
 
+    /** The HAP digest identifies the host file. Device bundle metadata identifies this installation. */
+    fun installedAppIdentity(bundle: String, version: Long): String {
+        requireOpen()
+        requireIdentifier(bundle, "Bundle name")
+        val raw = query { device.execute(listOf("bm", "dump", "-n", bundle), config.commandTimeout) }
+        return HarmonyOSBundleMetadata.installationId(raw, bundle, version)
+    }
+
     override fun scrollVertical() = swipe(SwipeDirection.UP, 400)
 
     override fun swipe(start: Point, end: Point, durationMs: Long) {

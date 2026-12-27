@@ -8,6 +8,9 @@ import org.apache.logging.log4j.ThreadContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import maestro.cli.CliError
+import maestro.cli.command.HarmonyOsHapOptions
+import maestro.cli.command.PreparationRejected
+import maestro.cli.command.PreparedHarmonyOsApp
 import maestro.cli.model.TestExecutionSummary
 import maestro.cli.report.ReportFormat
 import maestro.cli.report.ReporterFactory
@@ -100,7 +103,9 @@ internal class HarmonyOsShardRunner(
     private val format: ReportFormat,
     private val suiteName: String?,
     private val output: Path?,
+    private val hapPreparation: HarmonyOsHapOptions? = null,
 ) {
+    private var preparedApp: PreparedHarmonyOsApp? = null
     private val json = jacksonObjectMapper()
     private val clock = System.nanoTime()
     private fun elapsed() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - clock)
@@ -122,6 +127,14 @@ internal class HarmonyOsShardRunner(
         Files.createDirectory(root)
         println("HarmonyOS batch: $root")
         HarmonyOsShardResults.write(root.resolve("plan.json"), plan, HarmonyOsShardPlanner.MAX_REPORT_BYTES / 2)
+        hapPreparation?.let { options ->
+            schedule.verifySources()
+            preparedApp = try {
+                options.prepare(devices, schedule.chunks.flatMap { it.sequence.flows + it.flowsToRun }, env)
+            } catch (error: PreparationRejected) {
+                throw CliError(error.message.orEmpty())
+            }
+        }
         val gate = ShardStartGate(devices.size) { schedule.verifySources() }
         val executor = Executors.newFixedThreadPool(devices.size)
         val workers = try {
@@ -207,6 +220,17 @@ internal class HarmonyOsShardRunner(
             attempt = root.relativize(report.directory).joinToString("/")
             val session = report.sessionStarted(device)
             HarmonyOsSessionSupport.withSession(device) { opened ->
+                preparedApp?.let { app ->
+                    try {
+                        app.verify(device, opened.maestro.driver as maestro.drivers.HarmonyOSDriver)
+                    } catch (error: Exception) {
+                        gate.abort()
+                        if (error is InterruptedException || Thread.currentThread().isInterrupted) throw error
+                        problem = "HAP_RECHECK_FAILED"
+                        report.failed(CliError("Unable to verify the prepared application. No Flow was started."))
+                        return@withSession
+                    }
+                }
                 ready = elapsed()
                 if (!gate.awaitReady()) {
                     problem = gate.reason

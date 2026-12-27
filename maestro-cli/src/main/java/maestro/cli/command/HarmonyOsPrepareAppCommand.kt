@@ -25,8 +25,28 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
     @CommandLine.Option(names = ["--bundle"], required = true) private lateinit var bundle: String
     @CommandLine.Option(names = ["--sha256"], required = true) private lateinit var sha256: String
     @CommandLine.Option(names = ["--replace"]) private var replace: Boolean = false
+    @CommandLine.Option(names = ["--version-code"]) private var versionCode: Long? = null
 
     override fun call(): Int {
+        val result = HarmonyOsAppInput(file, bundle, sha256, replace, versionCode).install {
+            if (parent?.platform != "harmonyos") throw CliError("Use --platform harmonyos with harmonyos-prepare-app.")
+            HarmonyOsSessionSupport.validateOptions(host = parent?.host, port = parent?.port, driverHostPort = parent?.driverHostPort)
+            parent?.deviceId ?: throw CliError("Select an explicit --device before installing a HAP.")
+        }
+        val output = HarmonyOsBridgeStdout.output
+        output.write(jacksonObjectMapper().writeValueAsBytes(result.receipt))
+        output.write('\n'.code)
+        output.flush()
+        return result.exitCode
+    }
+}
+
+internal data class HarmonyOsInstallResult(val exitCode: Int, val receipt: Map<String, Any>)
+
+internal class HarmonyOsAppInput(
+    val file: Path, val bundle: String, val sha256: String, val replace: Boolean, val versionCode: Long?,
+) {
+    fun install(trackInstallation: Boolean = false, target: () -> String): HarmonyOsInstallResult {
         val receipt = mutableMapOf<String, Any>(
             "protocol" to "maestro.harmonyos.app-preparation", "schemaVersion" to 1,
             "status" to "failed", "cleanup" to "notStarted",
@@ -34,23 +54,28 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
         var code = "HAP_INPUT_INVALID"
         var installationError: Exception? = null
         try {
-            if (parent?.platform != "harmonyos") throw CliError("Use --platform harmonyos with harmonyos-prepare-app.")
-            val requestedDevice = parent?.deviceId ?: throw CliError("Select an explicit --device before installing a HAP.")
-            HarmonyOsSessionSupport.validateOptions(host = parent?.host, port = parent?.port, driverHostPort = parent?.driverHostPort)
+            val requestedDevice = target()
+            if (trackInstallation) receipt["deviceIdSha256"] = deviceHash(requestedDevice)
             val staging = Files.createTempDirectory("maestro-harmonyos-hap-")
             val stagedFile = staging.resolve("application.hap")
             var stagingOperationError: Throwable? = null
             try {
                 val hap = HarmonyOSHap.stage(file, stagedFile, bundle, sha256)
+                require(versionCode == null || versionCode == hap.versionCode) { "HAP versionCode does not match." }
                 receipt.putAll(mapOf("bundleId" to hap.bundleId, "versionCode" to hap.versionCode, "sha256" to hap.sha256))
                 code = "DEVICE_SELECTION_FAILED"
                 val hdc = HdcClient()
                 val device = HarmonyOsSessionSupport.selectDevice(requestedDevice, hdc)
+                require(device == requestedDevice) { "The selected HDC device changed." }
                 code = "SESSION_OPEN_FAILED"
                 receipt["cleanup"] = "unknown"
                 HarmonyOsSessionSupport.withSession(device, hdc = hdc) { session ->
                     try {
-                        (session.maestro.driver as HarmonyOSDriver).installHap(hap, replace)
+                        val driver = session.maestro.driver as HarmonyOSDriver
+                        driver.installHap(hap, replace)
+                        if (trackInstallation) {
+                            receipt["installationId"] = driver.installedAppIdentity(hap.bundleId, hap.versionCode)
+                        }
                     } catch (error: Exception) {
                         // Report the install outcome separately from the lease's cleanup outcome.
                         installationError = error
@@ -85,14 +110,14 @@ class HarmonyOsPrepareAppCommand : Callable<Int> {
             }
             receipt["error"] = mapOf("code" to code, "message" to (error.message ?: error.javaClass.simpleName))
         }
-        val output = HarmonyOsBridgeStdout.output
-        output.write(jacksonObjectMapper().writeValueAsBytes(receipt))
-        output.write('\n'.code)
-        output.flush()
-        return if (receipt["status"] == "installed") 0 else 1
+        return HarmonyOsInstallResult(if (receipt["status"] == "installed") 0 else 1, receipt)
     }
 
-    private companion object {
-        val logger = LoggerFactory.getLogger(HarmonyOsPrepareAppCommand::class.java)
+    companion object {
+        private val logger = LoggerFactory.getLogger(HarmonyOsPrepareAppCommand::class.java)
+
+        fun deviceHash(device: String): String = java.util.HexFormat.of().formatHex(
+            java.security.MessageDigest.getInstance("SHA-256").digest(device.toByteArray()),
+        )
     }
 }
