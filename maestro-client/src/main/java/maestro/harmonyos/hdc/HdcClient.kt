@@ -37,6 +37,12 @@ class HdcClient(
 
     internal fun recordingResources(): HarmonyOSRecoveryJournal? = recoveryJournal
 
+    /** Check only on the error path, after the invocation has unwound. An active journal
+     * normally owns temporary files until the session is sealed and reconciled. */
+    internal fun hasUnconfirmedWork(): Boolean = recoveryJournal?.snapshot()?.issues?.any {
+        it.code != "SESSION_ACTIVE" && it.code != "OWNED_RESOURCES_REMAIN"
+    } == true
+
     internal fun allocateTemporaryFile(kind: String, extension: String): String =
         recoveryJournal?.allocateTemporaryFile(kind, extension)
             ?: "/data/local/tmp/maestro-$kind-${java.util.UUID.randomUUID()}.$extension"

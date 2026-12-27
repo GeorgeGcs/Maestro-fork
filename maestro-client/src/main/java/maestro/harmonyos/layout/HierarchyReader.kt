@@ -64,7 +64,7 @@ class HierarchyReader(
             val result = try {
                 hdc.shell(deviceId, layoutDumpArgs(remotePath, accessibilityLayout), remainingBudget())
             } catch (error: HdcCommandException) {
-                checkExtension(error.result, error)
+                if (!hdc.hasUnconfirmedWork()) checkExtension(error.result, error)
                 throw error
             }
             // Some UITest versions print usage and still return zero for an unknown flag.
@@ -89,7 +89,9 @@ class HierarchyReader(
         } finally {
             val cleanupErrors = mutableListOf<Throwable>()
             var cleanupInterruption: InterruptedException? = null
-            if (dumpAttempted) {
+            // A disconnected writer may still be running. Leave its registered file for
+            // sealed recovery instead of creating another unconfirmed command with rm.
+            if (dumpAttempted && (failure == null || !hdc.hasUnconfirmedWork())) {
                 if (Thread.currentThread().isInterrupted) {
                     cleanupErrors += HierarchyReadException(
                         "Device cleanup skipped after interruption; temporary layout may remain at $remotePath",

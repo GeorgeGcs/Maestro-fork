@@ -54,6 +54,8 @@ class HdcHarmonyOSDevice(
     private var layoutChannel: LoopbackLayoutChannel? = null
     private var layoutReason = "not_connected"
 
+    internal fun hasUnconfirmedWork(): Boolean = hdc.hasUnconfirmedWork()
+
     internal fun logLayoutBackend() {
         logger.info("HarmonyOS layout backend={} reason={}", if (layoutChannel == null) "hdc" else "rpc", layoutReason)
     }
@@ -243,8 +245,9 @@ class HdcHarmonyOSDevice(
             execute(listOf("hidumper", "-s", "DisplayManagerService", "-a", "-a"), timeout)
         } catch (error: HdcTimeoutException) {
             throw error
-        } catch (_: HdcException) {
+        } catch (error: HdcException) {
             checkInterrupted()
+            if (hasUnconfirmedWork()) throw error
             return null
         }
         return primaryDisplaySize(dump)
@@ -560,6 +563,8 @@ class HdcHarmonyOSDevice(
             if (readOnly) hdc.shellDiagnostic(deviceId, script, timeout, category)
             else hdc.shellFinite(deviceId, listOf("sh", "-c", script), timeout, HdcClient.finiteCommand(arguments), category)
         } catch (error: HdcCommandException) {
+            // An inner exit marker alone does not confirm the journal wrapper finished.
+            if (hasUnconfirmedWork()) throw error
             // HDC's text heuristic can identify a remote tool's [FAIL] output as a
             // transport error. Only this invocation's final status proves it ran.
             val confirmedStatus = remoteStatus(error.result.stdout, marker)
@@ -613,6 +618,7 @@ class HdcHarmonyOSDevice(
         } catch (error: HarmonyOSCommandException) {
             checkInterrupted()
             // Only a confirmed remote rejection permits the legacy capture backend.
+            if (hasUnconfirmedWork()) throw error
             scaledFramesAvailable = false
             logger.info("Scaled frame capture unavailable; using the original screenshot backend.")
             screenshot(remainingBudget(started + timeout.toNanos(), timeout))
@@ -658,7 +664,8 @@ class HdcHarmonyOSDevice(
             throw error
         } finally {
             val errors = mutableListOf<Throwable>()
-            if (captureAttempted) {
+            // Keep the remote file registered until its writer's completion is confirmed.
+            if (captureAttempted && (failure == null || !hasUnconfirmedWork())) {
                 if (Thread.currentThread().isInterrupted) {
                     errors += HdcException("Device cleanup skipped after interruption; temporary screenshot may remain at $remotePath")
                 } else {

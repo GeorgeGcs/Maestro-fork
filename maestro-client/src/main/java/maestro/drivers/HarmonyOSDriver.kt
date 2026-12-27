@@ -71,7 +71,7 @@ class HarmonyOSDriver(
     private val pendingFrame = AtomicReference<HarmonyOSScreenFrame?>()
     private val transport = ReentrantLock(true)
     @Volatile private var lastForegroundIo = 0L
-    @Volatile private var queryFailure: HdcTimeoutException? = null
+    @Volatile private var queryFailure: HdcException? = null
     private var useDisplaySize = false
     private var lastDeviceInfo: DeviceInfo? = null
     private var connectedPixels: Pair<Int, Int>? = null
@@ -603,9 +603,8 @@ class HarmonyOSDriver(
                 if (System.nanoTime() - lastForegroundIo < 350_000_000 && active?.sampleDue() != true) return
                 val bytes = try {
                     device.previewFrame(frameTimeout())
-                } catch (error: HdcTimeoutException) {
-                    // Like an explicit screenshot, a timed-out command may still be running remotely.
-                    queryFailure = error
+                } catch (error: Exception) {
+                    rememberUnconfirmedQuery(error)
                     throw error
                 }
                 if (!isFrame(bytes)) return
@@ -692,14 +691,21 @@ class HarmonyOSDriver(
         queryFailure?.let { throw it }
         try {
             action()
-        } catch (error: HdcTimeoutException) {
-            // Deleting a capture file does not prove the timed-out remote command ended.
-            // Keep completion hooks, failure screenshots and external callers from
-            // issuing more device work in this session. close() can still finish recordings.
-            queryFailure = error
+        } catch (error: Exception) {
+            rememberUnconfirmedQuery(error)
             throw error
         } finally {
             lastForegroundIo = System.nanoTime()
+        }
+    }
+
+    // A disconnect can lose the completion proof even when HDC exits immediately.
+    // Suppress follow-up queries and failure screenshots, but still let close() finish recordings.
+    private fun rememberUnconfirmedQuery(error: Exception) {
+        if (error is HdcTimeoutException) {
+            queryFailure = error
+        } else if (device is HdcHarmonyOSDevice && device.hasUnconfirmedWork()) {
+            queryFailure = error as? HdcException ?: HdcException("Device command completion is unconfirmed", error)
         }
     }
 
