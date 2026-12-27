@@ -27,6 +27,7 @@ import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.drivers.HarmonyOSDriver
 import maestro.filterOutOfBounds
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
+import maestro.harmonyos.layout.HarmonyOSLayoutStability
 import maestro.harmonyos.hdc.HdcClient
 import maestro.orchestra.MaestroCommand
 import maestro.orchestra.Orchestra
@@ -67,7 +68,7 @@ internal class HarmonyOsRecorderBackend(private val hdc: HdcClient = HdcClient()
         val selected = HarmonyOsSessionSupport.selectDevice(config.deviceId, hdc)
         Files.createDirectories(config.artifactsDir)
         val driverConfig = HarmonyOsSessionSupport.withLayoutRpc(
-            HarmonyOSDriverConfig(abilityName = config.abilityName, moduleName = config.moduleName),
+            HarmonyOSDriverConfig(abilityName = config.abilityName, moduleName = config.moduleName, layoutAppId = config.appId),
         )
         HarmonyOsSessionSupport.withSession(
             selected, hdc, driverConfig,
@@ -557,14 +558,6 @@ internal class HarmonyOsRecorder(
         return root
     }
 
-    private val flutterSurface = Regex("oh_flutter_[0-9]+")
-
-    private fun virtualRoot(parent: TreeNode?, type: String?): Boolean = when (parent?.attributes?.get("class")) {
-        "Web" -> type == "rootWebArea"
-        "XComponent" -> type == "root" && flutterSurface.matches(parent.attributes["resource-id"].orEmpty())
-        else -> false
-    }
-
     /**
      * UITest merges the app with the system status bar. Its clock/network text can
      * change during capture. Exclude only a recognized, non-overlapping status
@@ -579,7 +572,7 @@ internal class HarmonyOsRecorder(
         val excludedBounds = mutableListOf<Bounds>()
         fun overlaps(a: Bounds, b: Bounds): Boolean =
             a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-        fun visit(node: TreeNode, id: String, parentBundle: String?, parent: TreeNode?, virtualParent: Boolean): TreeNode {
+        fun visit(node: TreeNode, id: String): TreeNode {
             val bounds = node.toUiElementOrNull()?.bounds
             if (appBounds.isNotEmpty() && bounds != null && bounds.width > 0 && bounds.height > 0 &&
                 node.attributes["bundleName"] == "com.ohos.sceneboard" &&
@@ -590,20 +583,12 @@ internal class HarmonyOsRecorder(
                 excludedBounds += bounds
                 return node.copy(children = emptyList())
             }
-            val bundle = node.attributes["bundleName"]?.takeIf { it.isNotBlank() } ?: parentBundle
-            val type = node.attributes["class"]
-            val virtual = bundle == config.appId && parentBundle == config.appId &&
-                (virtualParent || virtualRoot(parent, type))
-            // UITest can reissue these handles on every read of an ArkWeb or Flutter subtree.
-            // Only the comparison copy changes. The host, hit-test data and raw snapshot stay intact.
-            val attributes = if (virtual && ("accessibilityId" in node.attributes || "hashcode" in node.attributes)) {
-                node.attributes.toMutableMap().apply { remove("accessibilityId"); remove("hashcode") }
-            } else node.attributes
-            return node.copy(attributes = attributes, children = node.children.mapIndexed { index, child ->
-                visit(child, "$id.$index", bundle, node, virtual)
+            return node.copy(children = node.children.mapIndexed { index, child ->
+                visit(child, "$id.$index")
             })
         }
-        return ScopedHierarchy(visit(root, "0", null, null, false), excludedIds, excludedBounds)
+        val comparison = HarmonyOSLayoutStability.comparison(visit(root, "0"), config.appId)
+        return ScopedHierarchy(comparison, excludedIds, excludedBounds)
     }
 
     private data class Candidate(val field: String, val source: String, val pattern: String)

@@ -20,6 +20,7 @@ import maestro.harmonyos.driver.HarmonyOSCommandInputs.unsupported
 import maestro.harmonyos.driver.HarmonyOSDevice
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
 import maestro.harmonyos.driver.HarmonyOSFlowFaults
+import maestro.harmonyos.layout.HarmonyOSLayoutStability
 import maestro.harmonyos.driver.HarmonyOSHap
 import maestro.harmonyos.driver.HarmonyOSHostFrameRecording
 import maestro.harmonyos.driver.HarmonyOSScreenFrame
@@ -415,6 +416,7 @@ class HarmonyOSDriver(
     override fun waitForAppToSettle(initialHierarchy: ViewHierarchy?, appId: String?, timeoutMs: Int?): ViewHierarchy? {
         requireOpen()
         val deadline = deadline(timeoutMs?.toLong() ?: config.settleTimeout.toMillis())
+        val owner = appId ?: activeAppId ?: config.layoutAppId
         var previous = recentHierarchyMatching(initialHierarchy)
         lastHierarchy = null
         var previousSampleNanos = 0L
@@ -427,6 +429,12 @@ class HarmonyOSDriver(
             previousSampleNanos = System.nanoTime() - started
             if (System.nanoTime() >= deadline) return null
             if (previous == current) return ViewHierarchy(current)
+            if (previous != null && owner != null) {
+                val before = HarmonyOSLayoutStability.comparison(previous, owner)
+                if (before == HarmonyOSLayoutStability.comparison(current, owner)) {
+                    return ViewHierarchy(current)
+                }
+            }
             previous = current
             if (!pause(deadline)) return null
         }

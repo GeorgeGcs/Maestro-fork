@@ -793,6 +793,50 @@ class HarmonyOSDriverTest {
     }
 
     @Test
+    fun `settling ignores reissued virtual handles only for the selected app and returns the latest raw tree`() {
+        for (flutter in listOf(true, false)) {
+            val device = Device()
+            val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+                layoutAppId = "org.app", pollInterval = Duration.ofMillis(1)))
+            driver.open()
+            val first = virtualLayout(1, "Add", flutter)
+            val latest = virtualLayout(2, "Add", flutter)
+            val samples = ArrayDeque(listOf(first, latest))
+            device.layout = { samples.removeFirst() }
+            val start = device.layoutReads
+            val settled = driver.waitForAppToSettle(null, null, 1000)
+            assertThat(device.layoutReads - start).isEqualTo(2)
+            assertThat(settled?.root).isSameInstanceAs(latest)
+            assertThat(first.aggregate().last().attributes["hashcode"]).isEqualTo("39:1")
+            assertThat(settled?.root?.aggregate()?.last()?.attributes?.get("accessibilityId")).isEqualTo("2")
+        }
+    }
+
+    @Test
+    fun `settling waits for the new label and compares other apps strictly`() {
+        for (target in listOf("org.app", "other.bundle", null)) {
+            val device = Device()
+            val driver = driver(device)
+            driver.open()
+            val visible = virtualLayout(3, "Next")
+            val samples = ArrayDeque(listOf(virtualLayout(1, "Add"), virtualLayout(2, "Next"), visible, visible))
+            device.layout = { samples.removeFirst() }
+            val start = device.layoutReads
+            val settled = driver.waitForAppToSettle(null, target, 1000)
+            assertThat(settled?.root).isSameInstanceAs(visible)
+            assertThat(device.layoutReads - start).isEqualTo(if (target == "org.app") 3 else 4)
+        }
+    }
+
+    private fun virtualLayout(handle: Int, label: String, flutter: Boolean = true): TreeNode {
+        val virtual = TreeNode(mutableMapOf("class" to if (flutter) "root" else "rootWebArea",
+            "hashcode" to "39:$handle", "accessibilityId" to handle.toString(), "text" to label))
+        val host = TreeNode(mutableMapOf("class" to if (flutter) "XComponent" else "Web",
+            "resource-id" to if (flutter) "oh_flutter_1" else "page"), listOf(virtual))
+        return TreeNode(mutableMapOf("bundleName" to "org.app"), listOf(host))
+    }
+
+    @Test
     fun `settling requires two fresh matching hierarchies`() {
         val device = Device()
         val driver = driver(device)

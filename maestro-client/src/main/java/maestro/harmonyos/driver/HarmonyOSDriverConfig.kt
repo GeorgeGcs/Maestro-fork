@@ -25,6 +25,8 @@ data class HarmonyOSDriverConfig(
     val hostRecordingDeduplicateFrames: Boolean = false,
     val requireLayoutRpc: Boolean = false,
     val accessibilityLayout: Boolean = false,
+    // A recorder can attach to an already running app, without calling launchApp.
+    val layoutAppId: String? = null,
 ) {
     init {
         require((layoutRpcPort == null) == (layoutRpcDevice == null)) { "Set both layout RPC port and target device" }
@@ -51,6 +53,7 @@ data class HarmonyOSDriverConfig(
             "Host recording requires an absolute FFmpeg path and is mutually exclusive with system recording."
         }
         abilityName?.let { requireIdentifier(it, "Ability name") }
+        layoutAppId?.let { requireIdentifier(it, "Layout application") }
         moduleName?.let { requireIdentifier(it, "Module name") }
     }
 }
