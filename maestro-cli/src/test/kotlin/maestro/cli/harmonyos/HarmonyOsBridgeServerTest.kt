@@ -14,6 +14,20 @@ class HarmonyOsBridgeServerTest {
     private val mapper = jacksonObjectMapper()
 
     @Test
+    fun `selector previews are connected read only requests with exact parameters`() {
+        val backend = Backend()
+        val params = mapOf("snapshotId" to "s", "nodeId" to "0")
+        val result = run(backend, listOf(request(1, "previewSelector", params), connect(2),
+            request(3, "previewSelector", params), request(4, "previewSelector", params + ("other" to "x")),
+            request(5, "disconnect")))
+        assertThat(result[0]["error"]["code"].asText()).isEqualTo("NOT_CONNECTED")
+        assertThat(result[2]["result"]["nodeId"].asText()).isEqualTo("0")
+        assertThat(result[3].has("error")).isTrue()
+        assertThat(backend.snapshots).isEqualTo(0)
+        assertThat(backend.actions).isEqualTo(0)
+    }
+
+    @Test
     fun `discovery works without a connection and explicit disconnect is acknowledged after release`() {
         val backend = Backend()
         val result = run(backend, listOf(request(1, "devices"), connect(2), request(3, "disconnect"), request(4, "disconnect")))
@@ -122,6 +136,8 @@ class HarmonyOsBridgeServerTest {
             closed = false
             try {
                 block(object : RecorderConnection {
+                    override fun previewSelector(snapshotId: String, nodeId: String): Any =
+                        mapOf("nodeId" to nodeId, "snapshotId" to snapshotId)
                     override fun snapshot(stopRequested: () -> Boolean): Any { snapshots++; return mapOf("snapshotId" to "fixture") }
                     override fun action(parameters: JsonNode): Any {
                         actions++

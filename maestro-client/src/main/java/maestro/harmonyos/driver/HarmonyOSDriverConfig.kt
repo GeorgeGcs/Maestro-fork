@@ -24,6 +24,7 @@ data class HarmonyOSDriverConfig(
     val hostRecordingFfmpeg: Path? = null,
     val hostRecordingDeduplicateFrames: Boolean = false,
     val requireLayoutRpc: Boolean = false,
+    val accessibilityLayout: Boolean = false,
 ) {
     init {
         require((layoutRpcPort == null) == (layoutRpcDevice == null)) { "Set both layout RPC port and target device" }

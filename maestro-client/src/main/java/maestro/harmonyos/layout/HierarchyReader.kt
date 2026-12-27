@@ -2,6 +2,8 @@ package maestro.harmonyos.layout
 
 import maestro.TreeNode
 import maestro.harmonyos.hdc.HdcClient
+import maestro.harmonyos.hdc.HdcCommandException
+import maestro.harmonyos.hdc.HdcCommandResult
 import maestro.harmonyos.hdc.HdcException
 import maestro.harmonyos.hdc.HdcTimeoutException
 import maestro.utils.TempFileHandler
@@ -26,6 +28,7 @@ class HierarchyReader(
     private val cleanupTimeout: Duration = Duration.ofSeconds(2),
     private val maxLayoutBytes: Int = 8 * 1024 * 1024,
     private val totalTimeout: Duration? = null,
+    private val accessibilityLayout: Boolean = false,
 ) {
     init {
         require(deviceId.isNotBlank()) { "A target device is required" }
@@ -58,7 +61,14 @@ class HierarchyReader(
             localFile = localDirectory.resolve("layout.json")
             checkInterrupted()
             dumpAttempted = true
-            val result = hdc.shell(deviceId, listOf("uitest", "dumpLayout", "-p", remotePath), remainingBudget())
+            val result = try {
+                hdc.shell(deviceId, layoutDumpArgs(remotePath, accessibilityLayout), remainingBudget())
+            } catch (error: HdcCommandException) {
+                checkExtension(error.result, error)
+                throw error
+            }
+            // Some UITest versions print usage and still return zero for an unknown flag.
+            checkExtension(result)
             if (DUMP_FAILURE.containsMatchIn(result.stdout) || DUMP_FAILURE.containsMatchIn(result.stderr)) {
                 throw HierarchyReadException("UITest failed to create the requested layout")
             }
@@ -66,6 +76,9 @@ class HierarchyReader(
             hdc.receiveFile(deviceId, remotePath, localFile, remainingBudget())
             checkInterrupted()
             val root = parser.parse(readLayout(localFile))
+            if (accessibilityLayout && !root.hasAccessibilityField()) {
+                throw HierarchyReadException("Extended UITest layout did not expose accessibilityText. Check the device's UITest version.")
+            }
             checkInterrupted()
             remainingBudget()
             return root
@@ -151,13 +164,31 @@ class HierarchyReader(
         }
     }
 
+    private fun checkExtension(result: HdcCommandResult, cause: HdcCommandException? = null) {
+        if (!accessibilityLayout) return
+        if (UNSUPPORTED_EXTENSION.containsMatchIn(result.stdout) || UNSUPPORTED_EXTENSION.containsMatchIn(result.stderr)) {
+            throw HierarchyReadException(
+                "This UITest does not support dumpLayout -e accessibility. Unset MAESTRO_HARMONYOS_ACCESSIBILITY to use the default layout.",
+                cause,
+            )
+        }
+    }
+
     private fun checkInterrupted() {
         if (Thread.currentThread().isInterrupted) throw InterruptedException("Hierarchy read interrupted")
     }
 
     private companion object {
         val DUMP_FAILURE = Regex("(?im)^\\s*DumpLayout failed:")
+        val UNSUPPORTED_EXTENSION = Regex("(?im)unrecognized option|unknown option|invalid (option|attribute name)|^\\s*usage:\\s*uitest")
     }
 }
+
+internal fun layoutDumpArgs(path: String, extended: Boolean): List<String> =
+    if (extended) listOf("uitest", "dumpLayout", "-e", "accessibility", "-p", path)
+    else listOf("uitest", "dumpLayout", "-p", path)
+
+internal fun TreeNode.hasAccessibilityField(): Boolean =
+    attributes.containsKey("accessibilityText") || children.any { it.hasAccessibilityField() }
 
 class HierarchyReadException(message: String, cause: Throwable? = null) : HdcException(message, cause)

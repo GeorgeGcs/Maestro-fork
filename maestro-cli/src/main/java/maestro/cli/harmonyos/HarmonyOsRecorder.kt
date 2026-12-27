@@ -86,7 +86,7 @@ internal class HarmonyOsRecorder(
     }
     private val mapper = jacksonObjectMapper()
     private data class Snapshot(val id: String, val root: TreeNode, val comparison: TreeNode,
-        val width: Int, val height: Int, val nodes: Map<String, TreeNode>, val excludedBounds: List<Bounds>)
+        val width: Int, val height: Int, val nodes: Map<String, TreeNode>, val excludedBounds: List<Bounds>, val editor: Boolean)
     private data class ScopedHierarchy(val comparison: TreeNode, val excludedIds: Set<String>, val excludedBounds: List<Bounds>)
     private var current: Snapshot? = null
 
@@ -208,11 +208,35 @@ internal class HarmonyOsRecorder(
         val id = UUID.randomUUID().toString()
         val screenshot = Base64.getEncoder().encodeToString(screen.png)
         budget.remaining()
-        current = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds)
-        return mapOf(
+        current = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds, preview)
+        return mutableMapOf<String, Any>(
             "snapshotId" to id, "width" to screen.width, "height" to screen.height,
             "screenshot" to mapOf("mimeType" to "image/png", "base64" to screenshot),
             "nodes" to output,
+        ).apply { if (preview) put("selectorPreviewVersion", 1) }
+    }
+
+    // Inspect the exact same snapshot as an action, including non-selectable nodes that
+    // might also match. Never ask the device for a second layout to populate the panel.
+    override fun previewSelector(snapshotId: String, nodeId: String): Any {
+        val snapshot = requireSnapshot(snapshotId)
+        if (!snapshot.editor) throw RecorderError("INVALID_PARAMS", "Only editor snapshots support selector previews.")
+        val target = snapshot.nodes[nodeId] ?: throw RecorderError("INVALID_PARAMS", "Unknown node in this snapshot.")
+        val nodes = snapshot.root.aggregate()
+        val ids = java.util.IdentityHashMap<TreeNode, String>()
+        snapshot.nodes.forEach { (id, node) -> ids[node] = id }
+        val choices = candidates(target).map { choice ->
+            val matches = matching(choice.field, choice.pattern, nodes)
+            mapOf(
+                "source" to choice.source, "count" to matches.size,
+                "unique" to (matches.singleOrNull() === target),
+                "matches" to matches.asSequence().mapNotNull(ids::get).take(200).toList(),
+                "yaml" to "${choice.field}: ${literal(choice.pattern)}",
+            )
+        }
+        return mapOf(
+            "snapshotId" to snapshotId, "nodeId" to nodeId, "candidates" to choices,
+            "accessibility" to driver.accessibilityLayout,
         )
     }
 
@@ -457,12 +481,13 @@ internal class HarmonyOsRecorder(
                 "tapOn:\n  point: ${literal("$x,$y")}\n  retryTapIfNoChange: false"
             }
         }
-        p.onlyFields("type", "snapshotId", "nodeId")
         val nodeId = p.requiredText("nodeId")
         val snapshot = requireSnapshot(snapshotId)
+        if (snapshot.editor) p.onlyFields("type", "snapshotId", "nodeId", "selectorSource")
+        else p.onlyFields("type", "snapshotId", "nodeId")
         val node = snapshot.nodes[nodeId] ?: throw RecorderError("INVALID_PARAMS", "Unknown node in this snapshot.")
         if (type == "tapOn" && node.enabled == false) throw RecorderError("INVALID_PARAMS", "The selected node is disabled.")
-        val selector = selector(node, snapshot.root.aggregate())
+        val selector = selector(node, snapshot.root.aggregate(), p.optionalText("selectorSource"))
         return {
             val refreshed = checkFresh(snapshot)
             // Use the same Maestro filter as the generated YAML, including hint matching.
@@ -529,16 +554,33 @@ internal class HarmonyOsRecorder(
         return ScopedHierarchy(visit(root, "0", null, null, false), excludedIds, excludedBounds)
     }
 
-    private fun selector(node: TreeNode, nodes: List<TreeNode>): Pair<String, String> {
-        val candidates = listOf("id" to node.attributes["resource-id"], "text" to node.attributes["text"], "text" to node.attributes["hintText"])
-        for ((field, value) in candidates) {
-            if (value.isNullOrBlank()) continue
+    private data class Candidate(val field: String, val source: String, val pattern: String)
+
+    private fun candidates(node: TreeNode): List<Candidate> = buildList {
+        fun offer(field: String, source: String) {
+            val value = node.attributes[source] ?: return
+            if (value.isBlank() || value.length > 1024 || value.any { it < ' ' || it == '\u007f' } ||
+                value.contains("\${") || (field == "id" && generatedId.matches(value))) return
             val pattern = Pattern.quote(value)
-            val matches = matching(field, pattern, nodes)
-            if (matches.size == 1 && matches.single() == node) return field to pattern
+            if (none { it.field == field && it.pattern == pattern }) add(Candidate(field, source, pattern))
+        }
+        offer("id", "resource-id")
+        offer("text", "text")
+        offer("text", "hintText")
+        if (driver.accessibilityLayout) offer("text", "accessibilityText")
+    }
+
+    private fun selector(node: TreeNode, nodes: List<TreeNode>, source: String?): Pair<String, String> {
+        for (candidate in candidates(node)) {
+            if (source != null && source != candidate.source) continue
+            val matches = matching(candidate.field, candidate.pattern, nodes)
+            if (matches.singleOrNull() === node) return candidate.field to candidate.pattern
         }
         throw RecorderError("AMBIGUOUS_SELECTOR", "No unique ID or text identifies this control. Select another node or explicitly choose a coordinate tap.")
     }
+
+    // RNOH's fallback is ComponentName(tag)@address. Numeric and qualified IDs remain valid.
+    private val generatedId = Regex("""[A-Za-z_][A-Za-z0-9_.]*\([0-9]+\)@(?:0[xX])?[0-9A-Fa-f]{6,16}""")
 
     private fun matching(field: String, pattern: String, nodes: List<TreeNode>): List<TreeNode> {
         val matcher = Regex(pattern, Orchestra.REGEX_OPTIONS)

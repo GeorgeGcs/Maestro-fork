@@ -141,6 +141,11 @@ internal object HarmonyOsSessionSupport {
                 "true" -> true
                 else -> throw CliError("MAESTRO_HARMONYOS_LAYOUT_RPC_REQUIRED must be true or false.")
             },
+            accessibilityLayout = when (environment["MAESTRO_HARMONYOS_ACCESSIBILITY"]?.trim()) {
+                null, "", "false" -> false
+                "true" -> true
+                else -> throw CliError("MAESTRO_HARMONYOS_ACCESSIBILITY must be true or false.")
+            },
         )
 
     fun <T> withSession(

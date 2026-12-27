@@ -97,6 +97,42 @@ class LayoutBackendTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `explicit accessibility missing from RPC is detected once per connection and respects strict RPC`(strict: Boolean) {
+        listener().use { server ->
+            val fixture = HdcFixture(server.localPort)
+            val device = fixture.device(requireLayoutRpc = strict, extended = true)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val peer = executor.submit {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 4000
+                        val input = socket.getInputStream()
+                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                        socket.getOutputStream().write("""{"result":{"attributes":{"text":"RPC"}}}""".toByteArray())
+                        check(input.read() == -1)
+                    }
+                }
+                device.connect()
+                repeat(2) {
+                    if (strict) {
+                        assertThat(assertThrows(HdcException::class.java) { device.hierarchy(budget) })
+                            .hasMessageThat().contains("accessibilityText")
+                    } else {
+                        assertThat(device.hierarchy(budget).attributes["accessibilityText"]).isEqualTo("Save")
+                    }
+                }
+                device.disconnect()
+                peer.get(5, TimeUnit.SECONDS)
+                assertThat(fixture.dumps).isEqualTo(if (strict) 0 else 2)
+            } finally {
+                device.disconnect()
+                executor.shutdownNow()
+            }
+        }
+    }
+
     private fun listener() = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 4000 }
 
     @ParameterizedTest
@@ -215,7 +251,7 @@ class LayoutBackendTest {
         var clicks = 0
         var acknowledge = false
 
-        fun device(requireLayoutRpc: Boolean = false): HdcHarmonyOSDevice {
+        fun device(requireLayoutRpc: Boolean = false, extended: Boolean = false): HdcHarmonyOSDevice {
             val runner = HdcCommandRunner { command, _ ->
                 val response = when {
                     command.last().let { it.contains("uiInput") && it.contains("click") } -> {
@@ -225,9 +261,13 @@ class LayoutBackendTest {
                     }
                     command.drop(1) == listOf("list", "targets") -> deviceId
                     command.drop(1) == listOf("fport", "ls") -> "$owner tcp:$port localabstract:uitest_socket [Forward]"
-                    command.last().startsWith("'uitest' 'dumpLayout'") -> { dumps++; "layout saved" }
+                    command.last().startsWith("'uitest' 'dumpLayout'") -> {
+                        check(command.last().contains("'-e' 'accessibility'") == extended)
+                        dumps++; "layout saved"
+                    }
                     command.getOrNull(3) == "file" && command.getOrNull(4) == "recv" -> {
-                        Files.writeString(Path.of(command.last()), """{"attributes":{"text":"HDC"},"children":[]}""")
+                        Files.writeString(Path.of(command.last()), if (extended) """{"attributes":{"accessibilityText":"Save"}}"""
+                            else """{"attributes":{"text":"HDC"},"children":[]}""")
                         "FileTransfer finish"
                     }
                     command.last().startsWith("'rm' '-f'") -> ""
@@ -235,7 +275,8 @@ class LayoutBackendTest {
                 }
                 HdcCommandResult(0, response, "")
             }
-            return HdcHarmonyOSDevice(deviceId, HdcClient("hdc", runner), port, requireLayoutRpc = requireLayoutRpc)
+            return HdcHarmonyOSDevice(deviceId, HdcClient("hdc", runner), port, requireLayoutRpc = requireLayoutRpc,
+                accessibilityLayout = extended)
         }
     }
 }

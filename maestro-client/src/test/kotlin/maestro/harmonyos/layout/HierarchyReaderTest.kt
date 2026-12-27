@@ -14,6 +14,37 @@ import java.time.Duration
 
 class HierarchyReaderTest {
     @Test
+    fun `extended layout is opt in and needs evidence of the requested attribute`() {
+        val runner = LayoutRunner(contents = """{"attributes":{},"children":[{"attributes":{"accessibilityText":"Save"}}]}""".toByteArray())
+        val root = HierarchyReader(HdcClient("hdc", runner), "USB-TEST", accessibilityLayout = true).read()
+        assertThat(root.children.single().attributes["accessibilityText"]).isEqualTo("Save")
+        assertThat(runner.calls.first().command.last()).startsWith("'uitest' 'dumpLayout' '-e' 'accessibility' '-p'")
+        assertThat(runner.calls).hasSize(3)
+        assertRemoved(runner)
+        val plain = LayoutRunner()
+        assertThrows(HierarchyReadException::class.java) {
+            HierarchyReader(HdcClient("hdc", plain), "USB-TEST", accessibilityLayout = true).read()
+        }
+        assertRemoved(plain)
+    }
+
+    @Test
+    fun `unsupported extension gives an actionable message regardless of exit code without transferring`() {
+        for (output in listOf(HdcCommandResult(0, "uitest: unrecognized option: e\nusage: uitest", ""),
+            HdcCommandResult(1, "", "uitest: unrecognized option: e\nusage: uitest"),
+            HdcCommandResult(0, "", "Invalid attribute name"))) {
+            val runner = LayoutRunner(dumpResult = output)
+            val error = assertThrows(HierarchyReadException::class.java) {
+                HierarchyReader(HdcClient("hdc", runner), "USB-TEST", accessibilityLayout = true).read()
+            }
+            assertThat(error.message).contains("-e accessibility")
+            assertThat(runner.calls).hasSize(2)
+            assertThat(runner.calls.last().command.last()).startsWith("'rm' '-f'")
+            assertThat(runner.localPaths).isEmpty()
+        }
+    }
+
+    @Test
     fun `dump and transfer share the remaining budget instead of equal time slices`() {
         val runner = LayoutRunner()
         val delayed = HdcCommandRunner { command, timeout ->

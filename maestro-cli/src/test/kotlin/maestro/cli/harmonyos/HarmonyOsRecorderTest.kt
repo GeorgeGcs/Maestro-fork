@@ -65,6 +65,76 @@ class HarmonyOsRecorderTest {
     }
 
     @Test
+    fun `preview and action agree on durable ID priority and explicit selection without another layout read`() = fixture { recorder, device, _ ->
+        device.queryTree = {
+            TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "resource-id" to "Button(3)@0x1234abcd",
+                "text" to "Save", "hintText" to "Keep changes"))
+        }
+        val frame = json(recorder.previewSnapshot())
+        assertThat(frame["selectorPreviewVersion"].asInt()).isEqualTo(1)
+        val before = device.reads
+        val choices = json(recorder.previewSelector(frame["snapshotId"].asText(), "0"))["candidates"]
+        assertThat(choices.map { it["source"].asText() }).containsExactly("text", "hintText").inOrder()
+        assertThat(choices[0]["matches"].single().asText()).isEqualTo("0")
+        assertThat(choices[0]["unique"].asBoolean()).isTrue()
+        assertThat(device.reads).isEqualTo(before)
+        val input = nodeAction("tapOn", frame, "0").deepCopy<com.fasterxml.jackson.databind.node.ObjectNode>()
+        input.put("selectorSource", "hintText")
+        val action = json(recorder.action(input))
+        assertThat(action["yaml"].asText()).contains(choices[1]["yaml"].asText())
+        assertThat(action["yaml"].asText()).doesNotContain("1234abcd")
+        assertThat(device.commands.count { it.take(3) == listOf("uitest", "uiInput", "click") }).isEqualTo(1)
+        assertThat(assertThrows<RecorderError> { recorder.previewSelector(frame["snapshotId"].asText(), "0") }.code)
+            .isEqualTo("STALE_SNAPSHOT")
+    }
+
+    @Test
+    fun `unbounded parent match is counted and ambiguous source cannot select another field`() = fixture { recorder, device, _ ->
+        device.queryTree = {
+            TreeNode(mutableMapOf("bounds" to "[0,0][80,120]"), listOf(
+                TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "text" to "Save", "resource-id" to "id(123)")),
+                // ViewHierarchy drops unbounded leaves but retains parents of on-screen nodes.
+                TreeNode(mutableMapOf("text" to "Save"), listOf(TreeNode(mutableMapOf("bounds" to "[2,45][30,65]")))),
+                TreeNode(mutableMapOf("text" to "Save")),
+            ))
+        }
+        val frame = json(recorder.previewSnapshot())
+        val choices = json(recorder.previewSelector(frame["snapshotId"].asText(), "0.0"))["candidates"]
+        assertThat(choices[0]["source"].asText()).isEqualTo("resource-id")
+        assertThat(choices[0]["unique"].asBoolean()).isTrue()
+        assertThat(choices[1]["count"].asInt()).isEqualTo(2)
+        assertThat(choices[1]["matches"].size()).isEqualTo(1)
+        assertThat(choices[1]["unique"].asBoolean()).isFalse()
+        val input = nodeAction("tapOn", frame, "0.0").deepCopy<com.fasterxml.jackson.databind.node.ObjectNode>()
+        input.put("selectorSource", "text")
+        assertThat(assertThrows<RecorderError> { recorder.action(input) }.code).isEqualTo("AMBIGUOUS_SELECTOR")
+        assertThat(device.commands).isEmpty()
+    }
+
+    @Test
+    fun `accessibility candidates require the same extended layout profile for replay`() {
+        for (extended in listOf(false, true)) fixture(accessibility = extended) { recorder, device, _ ->
+            device.queryTree = {
+                TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "description" to "ignored",
+                    "accessibilityText" to "Save", "accessibilityId" to "777"))
+            }
+            val frame = json(recorder.previewSnapshot())
+            val preview = json(recorder.previewSelector(frame["snapshotId"].asText(), "0"))
+            assertThat(preview["accessibility"].asBoolean()).isEqualTo(extended)
+            if (extended) {
+                assertThat(preview["candidates"].single()["source"].asText()).isEqualTo("accessibilityText")
+                val response = json(recorder.action(nodeAction("assertVisible", frame, "0")))
+                assertThat(response["yaml"].asText()).contains("Save")
+            } else {
+                assertThat(preview["candidates"].size()).isEqualTo(0)
+                assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", frame, "0")) }.code)
+                    .isEqualTo("AMBIGUOUS_SELECTOR")
+                assertThat(device.commands).isEmpty()
+            }
+        }
+    }
+
+    @Test
     fun `node tap uses a literal unique selector and executes only once`() = fixture { recorder, device, _ ->
         val snapshot = json(recorder.snapshot())
         val result = json(recorder.action(nodeAction("tapOn", snapshot, "0.1")))
@@ -380,9 +450,9 @@ class HarmonyOsRecorderTest {
         "type" to type, "snapshotId" to snapshot["snapshotId"].asText(), "nodeId" to nodeId))
     private fun json(value: Any): JsonNode = mapper.valueToTree(value)
 
-    private fun fixture(nanoTime: () -> Long = System::nanoTime, block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
+    private fun fixture(nanoTime: () -> Long = System::nanoTime, accessibility: Boolean = false, block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
         val device = Device()
-        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "EntryAbility",
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "EntryAbility", accessibilityLayout = accessibility,
             commandTimeout = Duration.ofSeconds(2), settleTimeout = Duration.ofMillis(100), pollInterval = Duration.ofMillis(1)))
         driver.open()
         Maestro(driver).use { maestro -> block(HarmonyOsRecorder(maestro,

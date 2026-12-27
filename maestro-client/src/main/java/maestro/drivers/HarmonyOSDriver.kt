@@ -56,7 +56,8 @@ class HarmonyOSDriver(
         config: HarmonyOSDriverConfig = HarmonyOSDriverConfig(),
     ) : this(HdcHarmonyOSDevice(deviceId, hdc, config.layoutRpcPort.also {
         require(it == null || deviceId == config.layoutRpcDevice) { "Layout RPC target differs from the selected device" }
-    }, config.arkWebPort, config.arkWebBundle, config.arkWebTarget, config.automaticLayoutRpc, config.requireLayoutRpc), config)
+    }, config.arkWebPort, config.arkWebBundle, config.arkWebTarget, config.automaticLayoutRpc, config.requireLayoutRpc,
+        config.accessibilityLayout), config)
 
     @Volatile private var opened = false
     private var recording: ScreenRecording? = null
@@ -80,6 +81,7 @@ class HarmonyOSDriver(
     override fun name(): String = "HarmonyOS"
 
     val strictFaultDiagnostics: Boolean get() = config.strictFaultDiagnostics
+    val accessibilityLayout: Boolean get() = config.accessibilityLayout
 
     fun flowFaults(appId: String, startMs: Long, endMs: Long): HarmonyOSFlowFaults? = transport.withLock {
         if (!opened || queryFailure != null) null else

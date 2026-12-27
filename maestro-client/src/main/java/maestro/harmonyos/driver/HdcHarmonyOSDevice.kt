@@ -10,6 +10,7 @@ import maestro.harmonyos.hdc.HdcCommandException
 import maestro.harmonyos.hdc.HdcException
 import maestro.harmonyos.hdc.HdcTimeoutException
 import maestro.harmonyos.layout.HierarchyReader
+import maestro.harmonyos.layout.hasAccessibilityField
 import maestro.harmonyos.layout.ArkWebLoopback
 import maestro.harmonyos.layout.LoopbackLayoutChannel
 import maestro.harmonyos.layout.UitestLayoutException
@@ -47,7 +48,9 @@ class HdcHarmonyOSDevice(
     private val arkWebTarget: HarmonyOSArkWebTarget? = null,
     private val automaticLayoutRpc: Boolean = false,
     private val requireLayoutRpc: Boolean = false,
+    private val accessibilityLayout: Boolean = false,
 ) : HarmonyOSDevice {
+    private var rpcMissingAccessibility = false
     private var layoutChannel: LoopbackLayoutChannel? = null
     private var layoutReason = "not_connected"
 
@@ -61,6 +64,7 @@ class HdcHarmonyOSDevice(
     private var verifiedArkWebLayout: VerifiedArkWebLayout? = null
 
     override fun disconnect() {
+        rpcMissingAccessibility = false
         layoutChannel?.close()
         layoutChannel = null
         displayRpcUnsupported = false
@@ -377,12 +381,23 @@ class HdcHarmonyOSDevice(
     private fun nativeHierarchy(deadline: Long, timeout: Duration): TreeNode {
         val trace = StepTransport.active()
         val query = trace?.query()
-        var route = "direct"
-        layoutChannel?.let { channel ->
+        var route = if (rpcMissingAccessibility) "rpc_missing_accessibility" else "direct"
+        layoutChannel?.takeUnless { rpcMissingAccessibility }?.let { channel ->
             val rpcBudget = minOf(timeout.dividedBy(2), Duration.ofSeconds(2))
             if (rpcBudget >= Duration.ofMillis(1)) {
                 try {
-                    return channel.snapshot(rpcBudget).also { trace?.record("layout=$query rpc=ok") }
+                    val tree = channel.snapshot(rpcBudget)
+                    if (!accessibilityLayout || tree.hasAccessibilityField()) {
+                        trace?.record("layout=$query rpc=ok")
+                        return tree
+                    }
+                    // Remember a missing extension only for this connection. Other RPC APIs
+                    // (rotation and display size) are still usable.
+                    rpcMissingAccessibility = true
+                    route = "rpc_missing_accessibility"
+                    logger.info("HarmonyOS layout RPC lacks accessibilityText, requiredRPC={}", requireLayoutRpc)
+                    trace?.record("layout=$query rpc=missing_accessibility")
+                    return@let
                 } catch (error: HdcException) {
                     disableLayoutRpc(channel, error)
                 } catch (error: UitestLayoutException) {
@@ -393,6 +408,7 @@ class HdcHarmonyOSDevice(
                     if (requireLayoutRpc) "required" else "fallback")
             } else route = "rpc_budget_too_small"
         }
+        if (requireLayoutRpc && rpcMissingAccessibility) throw HdcException("Required UITest layout RPC lacks accessibilityText.")
         if (requireLayoutRpc) throw HdcException("Required UITest layout RPC could not read the hierarchy: $layoutReason")
         val budget = remainingBudget(deadline, timeout)
         return try {
@@ -401,6 +417,7 @@ class HdcHarmonyOSDevice(
                 commandTimeout = budget,
                 cleanupTimeout = Duration.ofSeconds(2),
                 totalTimeout = budget,
+                accessibilityLayout = accessibilityLayout,
             ).read().also { trace?.record("layout=$query hdc=ok route=$route") }
         } catch (error: Exception) {
             trace?.record("layout=$query hdc=failed route=$route")

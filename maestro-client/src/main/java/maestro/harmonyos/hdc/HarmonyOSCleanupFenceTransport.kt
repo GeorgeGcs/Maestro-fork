@@ -2,6 +2,7 @@ package maestro.harmonyos.hdc
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import maestro.harmonyos.layout.layoutDumpArgs
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.time.Duration
@@ -69,7 +70,11 @@ class HarmonyOSCleanupFenceTransport(private val hdc: HdcClient, private val cal
             val paths = node["temporaryFiles"].map { it.asText() }
             require(paths.size in 1..512 && paths.distinct().size == paths.size)
             require(paths.all { it.matches(Regex(Regex.escape(root) + "/files/(?:layout-$uuid\\.json|screen-$uuid\\.png)")) })
-            val target = paths.filter { it.endsWith(".json") && listOf(listOf("rm", "-f", it), listOf("uitest", "dumpLayout", "-p", it)).any { args -> hash(mapper.writeValueAsBytes(args)) == pending["sha256"].asText() } }.single()
+            val target = paths.filter { path ->
+                path.endsWith(".json") && listOf(
+                    listOf("rm", "-f", path), layoutDumpArgs(path, false), layoutDumpArgs(path, true),
+                ).any { args -> hash(mapper.writeValueAsBytes(args)) == pending["sha256"].asText() }
+            }.single()
             return CleanupFenceScope(device, owner, generation, root, pending["id"].asText(), pending["sha256"].asText(),
                 target, ops.map { it["id"].asText() }, paths)
         }
