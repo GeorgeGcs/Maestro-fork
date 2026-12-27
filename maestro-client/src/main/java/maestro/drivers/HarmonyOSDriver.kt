@@ -23,6 +23,7 @@ import maestro.harmonyos.driver.HarmonyOSFlowFaults
 import maestro.harmonyos.driver.HarmonyOSHap
 import maestro.harmonyos.driver.HarmonyOSHostFrameRecording
 import maestro.harmonyos.driver.HarmonyOSScreenFrame
+import maestro.harmonyos.driver.HarmonyOSWebCheck
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.driver.requireIdentifier
 import maestro.harmonyos.hdc.HdcClient
@@ -355,6 +356,11 @@ class HarmonyOSDriver(
     }
 
     data class RecorderScreen(val png: ByteArray, val width: Int, val height: Int)
+
+    fun inspectWeb(binding: HarmonyOSDriverConfig, timeout: Duration): HarmonyOSWebCheck {
+        requireOpen()
+        return query { device.inspectWeb(binding, minOf(config.commandTimeout, timeout)) }
+    }
 
     fun recorderScreen(timeout: Duration): RecorderScreen {
         requireOpen()

@@ -23,6 +23,7 @@ interface HarmonyOSDevice {
         throw UnsupportedOperationException("This HarmonyOS device backend does not support media import.")
     fun flowFaults(appId: String, startMs: Long, endMs: Long, timeout: Duration): HarmonyOSFlowFaults? = null
     fun hierarchy(timeout: Duration): TreeNode
+    fun inspectWeb(config: HarmonyOSDriverConfig, timeout: Duration): HarmonyOSWebCheck = HarmonyOSWebCheck.UNAVAILABLE
     fun queryCss(selector: String, timeout: Duration, hierarchyNodes: List<TreeNode> = emptyList()): List<TreeNode> =
         throw UnsupportedOperationException("This HarmonyOS device backend does not support CSS selectors.")
     fun awaitCssTapHit(selector: String, nodeId: String, point: Point, timeout: Duration): Unit =

@@ -15,6 +15,7 @@ import maestro.harmonyos.hdc.HdcTimeoutException
 import maestro.harmonyos.layout.UitestLayoutParser
 import maestro.harmonyos.driver.HarmonyOSDevice
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
+import maestro.harmonyos.driver.HarmonyOSWebCheck
 import maestro.orchestra.Orchestra
 import maestro.orchestra.yaml.YamlCommandReader
 import maestro.utils.FileAccessScope
@@ -32,6 +33,71 @@ import javax.imageio.ImageIO
 class HarmonyOsRecorderTest {
     @TempDir lateinit var directory: Path
     private val mapper = jacksonObjectMapper()
+
+    private val webEnv = mapOf(
+        "MAESTRO_HARMONYOS_ARKWEB_PORT" to "31999",
+        "MAESTRO_HARMONYOS_ARKWEB_BUNDLE" to "org.example.recorder",
+        "MAESTRO_HARMONYOS_ARKWEB_WEBVIEW_ID" to "second",
+        "MAESTRO_HARMONYOS_ARKWEB_PAGE_URL" to "https://example.org/page?private-value",
+    )
+
+    private fun webTree(window: String = "42", second: String = "second"): TreeNode {
+        fun web(id: String, bounds: String) = TreeNode(mutableMapOf("class" to "Web",
+            "hostWindowId" to window, "resource-id" to id, "bounds" to bounds))
+        return TreeNode(mutableMapOf("bounds" to "[0,0][80,120]", "bundleName" to "org.example.recorder"),
+            listOf(web("first", "[0,0][80,50]"), web(second, "[0,50][80,100]"),
+                TreeNode(mutableMapOf("bounds" to "[0,100][80,120]", "bundleName" to "org.other.app"),
+                    listOf(web("second", "[0,100][80,120]")))))
+    }
+
+    @Test
+    fun `web inventory is native and private until an explicit check on this snapshot`() =
+        fixture(webEnvironment = webEnv) { recorder, device, _ ->
+            device.queryTree = { webTree() }
+            val snapshot = json(recorder.previewSnapshot())
+            val info = snapshot["webContext"]
+            assertThat(info["status"].asText()).isEqualTo("READY")
+            assertThat(info["views"].asInt()).isEqualTo(2)
+            assertThat(info["view"].asInt()).isEqualTo(2)
+            assertThat(info["windows"].asInt()).isEqualTo(1)
+            assertThat(info["matches"].asInt()).isEqualTo(1)
+            assertThat(snapshot.toString()).doesNotContain("private-value")
+            assertThat(device.webChecks).isEqualTo(0)
+            val reads = device.reads
+            val id = snapshot["snapshotId"].asText()
+            assertThat(json(recorder.inspectWeb(id))["status"].asText()).isEqualTo("VERIFIED")
+            assertThat(device.webChecks).isEqualTo(1)
+            assertThat(device.reads).isEqualTo(reads + 1)
+            device.queryTree = { webTree("43") }
+            assertThat(assertThrows<RecorderError> { recorder.inspectWeb(id) }.code).isEqualTo("STALE_SNAPSHOT")
+            assertThat(device.webChecks).isEqualTo(1)
+            val agent = json(recorder.snapshot())
+            assertThat(agent.has("webContext")).isFalse()
+            assertThrows<RecorderError> { recorder.inspectWeb(agent["snapshotId"].asText()) }
+            assertThrows<RecorderError> { recorder.inspectWeb(id) }
+            assertThat(device.inputs).isEmpty()
+        }
+
+    @Test
+    fun `incomplete ambiguous or unrelated web bindings never probe`() {
+        fun status(options: Map<String, String>, tree: TreeNode = webTree()) =
+            HarmonyOsWebPreview("org.example.recorder", options).describe(tree)?.get("status")
+        assertThat(status(emptyMap())).isEqualTo("NOT_CONFIGURED")
+        assertThat(status(webEnv - "MAESTRO_HARMONYOS_ARKWEB_PAGE_URL")).isEqualTo("CONFIG_INVALID")
+        assertThat(status(webEnv.filterKeys { !it.endsWith("_PAGE_URL") && !it.endsWith("_WEBVIEW_ID") })).isEqualTo("TARGET_REQUIRED")
+        assertThat(status(webEnv + ("MAESTRO_HARMONYOS_ARKWEB_BUNDLE" to "org.other.app"))).isEqualTo("OTHER_APP")
+        assertThat(status(webEnv, webTree(""))).isEqualTo("WINDOW_UNKNOWN")
+        assertThat(status(webEnv, webTree(second = "third"))).isEqualTo("NOT_FOUND")
+        fixture(webEnvironment = webEnv + ("MAESTRO_HARMONYOS_ARKWEB_WEBVIEW_ID" to "first")) { recorder, device, _ ->
+            device.queryTree = { webTree(second = "first") }
+            val snapshot = json(recorder.previewSnapshot())
+            assertThat(snapshot["webContext"]["status"].asText()).isEqualTo("AMBIGUOUS")
+            val reads = device.reads
+            assertThrows<RecorderError> { recorder.inspectWeb(snapshot["snapshotId"].asText()) }
+            assertThat(device.webChecks).isEqualTo(0)
+            assertThat(device.reads).isEqualTo(reads)
+        }
+    }
 
     @Test
     fun `snapshot provides real pixel dimensions and hierarchical selectable nodes`() = fixture { recorder, _, _ ->
@@ -450,17 +516,24 @@ class HarmonyOsRecorderTest {
         "type" to type, "snapshotId" to snapshot["snapshotId"].asText(), "nodeId" to nodeId))
     private fun json(value: Any): JsonNode = mapper.valueToTree(value)
 
-    private fun fixture(nanoTime: () -> Long = System::nanoTime, accessibility: Boolean = false, block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
+    private fun fixture(nanoTime: () -> Long = System::nanoTime, accessibility: Boolean = false,
+        webEnvironment: Map<String, String> = emptyMap(), block: (HarmonyOsRecorder, Device, Maestro) -> Unit) {
         val device = Device()
         val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(abilityName = "EntryAbility", accessibilityLayout = accessibility,
             commandTimeout = Duration.ofSeconds(2), settleTimeout = Duration.ofMillis(100), pollInterval = Duration.ofMillis(1)))
         driver.open()
         Maestro(driver).use { maestro -> block(HarmonyOsRecorder(maestro,
             RecorderConfig("fixture-device", "org.example.recorder", "EntryAbility", null, directory),
-            snapshotTimeoutMs = 500, snapshotPollMs = 1, nanoTime = nanoTime), device, maestro) }
+            snapshotTimeoutMs = 500, snapshotPollMs = 1, nanoTime = nanoTime, webEnvironment = webEnvironment), device, maestro) }
     }
 
     private class Device : HarmonyOSDevice {
+        var webChecks = 0
+        override fun inspectWeb(config: HarmonyOSDriverConfig, timeout: Duration): HarmonyOSWebCheck {
+            webChecks++
+            assertThat(config.arkWebTarget?.webViewId).isEqualTo("second")
+            return HarmonyOSWebCheck.VERIFIED
+        }
         var title = "Ready"
         var duplicateId: String? = null
         var onRead: (String, Duration) -> Unit = { _, _ -> }

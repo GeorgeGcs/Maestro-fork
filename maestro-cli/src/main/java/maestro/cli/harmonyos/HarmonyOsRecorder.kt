@@ -72,7 +72,7 @@ internal class HarmonyOsRecorderBackend(private val hdc: HdcClient = HdcClient()
         HarmonyOsSessionSupport.withSession(
             selected, hdc, driverConfig,
             ownerId = config.sessionId ?: UUID.randomUUID().toString(),
-        ) { session -> block(HarmonyOsRecorder(session.maestro, config)) }
+        ) { session -> block(HarmonyOsRecorder(session.maestro, config, webEnvironment = System.getenv())) }
     }
 
     override fun noteUncertainCleanup(sessionId: String) {
@@ -103,6 +103,7 @@ internal class HarmonyOsRecorder(
     private val snapshotTimeoutMs: Long = 20_000,
     private val snapshotPollMs: Long = 100,
     private val agentLookupTimeoutMs: Long = 5000,
+    webEnvironment: Map<String, String> = emptyMap(),
     private val nanoTime: () -> Long = System::nanoTime,
 ) : AgentRecorderConnection {
     init {
@@ -115,6 +116,7 @@ internal class HarmonyOsRecorder(
     private var current: Snapshot? = null
 
     private val driver = maestro.driver as HarmonyOSDriver
+    private val webPreview = HarmonyOsWebPreview(config.appId, webEnvironment)
 
     // An HDC call owns its timeout and completion journal. Check the snapshot deadline at
     // command boundaries instead of interrupting the thread that is committing its receipt.
@@ -237,7 +239,25 @@ internal class HarmonyOsRecorder(
             "snapshotId" to id, "width" to screen.width, "height" to screen.height,
             "screenshot" to mapOf("mimeType" to "image/png", "base64" to screenshot),
             "nodes" to output,
-        ).apply { if (preview) put("selectorPreviewVersion", 1) }
+        ).apply {
+            if (preview) {
+                put("selectorPreviewVersion", 1)
+                webPreview.describe(before)?.let { put("webContext", it) }
+            }
+        }
+    }
+
+    override fun inspectWeb(snapshotId: String): Any {
+        val snapshot = requireSnapshot(snapshotId)
+        if (!snapshot.editor || webPreview.describe(snapshot.root)?.get("status") != "READY") {
+            throw RecorderError("INVALID_PARAMS", "An explicit, unambiguous WebView binding is required.")
+        }
+        val fresh = driver.contentDescriptor(Duration.ofSeconds(4))
+        val clipped = fresh.filterOutOfBounds(snapshot.width, snapshot.height) ?: fresh
+        if (scope(clipped).comparison != snapshot.comparison) {
+            throw RecorderError("STALE_SNAPSHOT", "The WebView or its window changed. Refresh before inspecting.")
+        }
+        return mapOf("snapshotId" to snapshotId, "status" to webPreview.check(driver))
     }
 
     // Inspect the exact same snapshot as an action, including non-selectable nodes that

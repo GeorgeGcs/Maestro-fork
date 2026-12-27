@@ -49,6 +49,12 @@ internal class ArkWebLoopback(
         }
     }
 
+    /** Check the explicit URL and page marker without injecting the Maestro DOM script. */
+    fun verifyDocument(timeout: Duration, verifyForward: (Duration) -> String?): Boolean {
+        requireNotNull(target)
+        return read(emptyList(), timeout, null, verifyForward) == "verified"
+    }
+
     fun snapshot(bounds: List<Int>, timeout: Duration, verifyForward: (Duration) -> String?): TreeNode? =
         read(bounds, timeout, "window.maestro.getContentDescription()", verifyForward)
             ?.let { json.readValue(it, TreeNode::class.java) }
@@ -90,7 +96,7 @@ internal class ArkWebLoopback(
     private fun read(
         bounds: List<Int>,
         timeout: Duration,
-        operation: String,
+        operation: String?,
         verifyForward: (Duration) -> String?,
         forceVerification: Boolean = false,
     ): String? {
@@ -100,7 +106,7 @@ internal class ArkWebLoopback(
             if (nanos <= 0) throw java.util.concurrent.TimeoutException("ArkWeb snapshot deadline expired")
             return Duration.ofNanos(nanos)
         }
-        val scope = if (target == null) null else cssTapScope.get()
+        val scope = if (target == null || operation == null) null else cssTapScope.get()
         val verifyForDispatch = forceVerification && scope != null
         var active = connection?.takeIf { !it.failed && nowNanos() - it.openedAt < FORWARD_TTL_NANOS }
         val needsVerification = verifyForDispatch || active == null || (target != null && (
@@ -147,10 +153,12 @@ internal class ArkWebLoopback(
             logger.info("HarmonyOS ArkWeb phase=device-forward-reused elapsedMs=0")
         }
         checkNotNull(active)
-        val (left, top, right, bottom) = bounds
-        val capture = "$script; window.maestro.arkWebTapIdentityEnabled = true; maestro.viewportX = $left; maestro.viewportY = $top;" +
-            " maestro.viewportWidth = ${right - left}; maestro.viewportHeight = ${bottom - top};" +
-            " JSON.stringify($operation, window.maestro.cycleSafeReplacer());"
+        val capture = if (operation == null) "'verified';" else {
+            val (left, top, right, bottom) = bounds
+            "$script; window.maestro.arkWebTapIdentityEnabled = true; maestro.viewportX = $left; maestro.viewportY = $top;" +
+                " maestro.viewportWidth = ${right - left}; maestro.viewportHeight = ${bottom - top};" +
+                " JSON.stringify($operation, window.maestro.cycleSafeReplacer());"
+        }
         val expression = if (target == null) capture else {
             val url = json.writeValueAsString(target.pageUrl)
             val webViewId = json.writeValueAsString(target.webViewId)

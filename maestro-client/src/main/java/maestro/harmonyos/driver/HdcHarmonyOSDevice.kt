@@ -446,16 +446,7 @@ class HdcHarmonyOSDevice(
     private fun findArkWebTarget(nativeTree: TreeNode): ArkWebView? {
         if (arkWebPort == null) return null
         val bundle = arkWebBundle ?: return null
-        val webViews = mutableListOf<TreeNode>()
-        fun findWebViews(node: TreeNode, owner: String?) {
-            val actualOwner = node.attributes["bundleName"]?.takeIf { it.isNotBlank() } ?: owner
-            if (node.attributes["class"] == "Web" && actualOwner == bundle &&
-                (arkWebTarget == null || node.attributes["resource-id"] == arkWebTarget.webViewId)
-            ) webViews += node
-            node.children.forEach { findWebViews(it, actualOwner) }
-        }
-        findWebViews(nativeTree, null)
-        val webView = webViews.singleOrNull() ?: return null
+        val webView = HarmonyOSWebHosts.read(nativeTree, bundle).matching(arkWebTarget).singleOrNull() ?: return null
         val bounds = webView.attributes["bounds"]
             ?.let { Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""").matchEntire(it) }
             ?.groupValues?.drop(1)?.map(String::toInt) ?: return null
@@ -478,10 +469,30 @@ class HdcHarmonyOSDevice(
 
         val budget = minOf(remainingBudget(deadline, timeout), Duration.ofSeconds(3))
         return checkNotNull(arkWeb).read(target.bounds, budget) { verificationBudget ->
-            val webDeadline = System.nanoTime() + verificationBudget.toNanos()
-            val pid = execute(listOf("pidof", bundle), remainingBudget(webDeadline, verificationBudget))
-            pid.takeIf { it.matches(Regex("[1-9][0-9]*")) &&
-                hdc.hasArkWebForward(deviceId, port, it, remainingBudget(webDeadline, verificationBudget)) }
+            verifyWebProcess(bundle, port, verificationBudget)
+        }
+    }
+
+    private fun verifyWebProcess(bundle: String, port: Int, budget: Duration, onPid: () -> Unit = {}): String? {
+        val deadline = System.nanoTime() + budget.toNanos()
+        val pid = execute(listOf("pidof", bundle), remainingBudget(deadline, budget))
+        if (!pid.matches(Regex("[1-9][0-9]*"))) return null
+        onPid()
+        return pid.takeIf { hdc.hasArkWebForward(deviceId, port, it, remainingBudget(deadline, budget)) }
+    }
+
+    override fun inspectWeb(config: HarmonyOSDriverConfig, timeout: Duration): HarmonyOSWebCheck {
+        val bundle = requireNotNull(config.arkWebBundle)
+        val port = requireNotNull(config.arkWebPort)
+        val target = requireNotNull(config.arkWebTarget)
+        var failedAt = HarmonyOSWebCheck.PROCESS_UNVERIFIED
+        // Never reuse this socket for a subsequent inspection, recorder action or playback.
+        return ArkWebLoopback(port, target).use { client ->
+            val verified = client.verifyDocument(minOf(timeout, Duration.ofSeconds(3))) { remaining ->
+                verifyWebProcess(bundle, port, remaining) { failedAt = HarmonyOSWebCheck.FORWARD_UNVERIFIED }
+                    ?.also { failedAt = HarmonyOSWebCheck.PAGE_UNVERIFIED }
+            }
+            if (verified) HarmonyOSWebCheck.VERIFIED else failedAt
         }
     }
 

@@ -40,6 +40,8 @@ internal data class RecorderConfig(
 internal interface RecorderConnection {
     fun snapshot(stopRequested: () -> Boolean = { false }): Any
     fun previewSnapshot(): Any = snapshot()
+    fun inspectWeb(snapshotId: String): Any =
+        throw RecorderError("UNKNOWN_METHOD", "This recorder does not support WebView inspection.")
     fun previewSelector(snapshotId: String, nodeId: String): Any =
         throw RecorderError("UNKNOWN_METHOD", "This recorder does not support selector previews.")
     fun action(parameters: JsonNode): Any
@@ -100,7 +102,7 @@ internal class HarmonyOsBridgeServer(
                             request.params.onlyFields()
                             success(request, mapOf("disconnected" to true))
                         }
-                        "snapshot", "previewSelector", "action" -> throw RecorderError("NOT_CONNECTED", "Connect to a device first.")
+                        "snapshot", "previewSelector", "inspectWeb", "action" -> throw RecorderError("NOT_CONNECTED", "Connect to a device first.")
                         else -> throw RecorderError("UNKNOWN_METHOD", "Unknown bridge method: ${request.method}")
                     }
                 } catch (error: Exception) {
@@ -203,6 +205,10 @@ internal class HarmonyOsBridgeServer(
                     "snapshot" -> {
                         request.params.onlyFields()
                         success(request, connection.previewSnapshot())
+                    }
+                    "inspectWeb" -> {
+                        request.params.onlyFields("snapshotId")
+                        success(request, connection.inspectWeb(request.params.requiredText("snapshotId")))
                     }
                     "previewSelector" -> {
                         request.params.onlyFields("snapshotId", "nodeId")

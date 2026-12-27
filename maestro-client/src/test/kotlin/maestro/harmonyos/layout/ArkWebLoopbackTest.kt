@@ -14,6 +14,44 @@ import java.time.Duration
 
 class ArkWebLoopbackTest {
     @Test
+    fun `inspection checks URL and marker without installing a helper or reading page contents`() {
+        val json = ObjectMapper()
+        val expressions = java.util.concurrent.CopyOnWriteArrayList<String>()
+        MockWebServer().use { server ->
+            server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+            val timeout = Duration.ofSeconds(3)
+            val target = HarmonyOSArkWebTarget("probe", "https://example.test/probe")
+            ArkWebLoopback(server.port, target).use { client ->
+                assertThat(client.verifyDocument(timeout) { null }).isFalse()
+                assertThat(server.requestCount).isEqualTo(0)
+            }
+            for (value in listOf("verified", "null")) {
+                server.enqueue(MockResponse().setBody("""[
+                  {"type":"page","url":"https://example.test/probe","webSocketDebuggerUrl":"ws://127.0.0.1:${server.port}/devtools/page/one"}
+                ]"""))
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val request = json.readTree(text)
+                        expressions += request.path("params").path("expression").asText()
+                        webSocket.send(json.writeValueAsString(mapOf("id" to request.path("id").asLong(),
+                            "result" to mapOf("result" to mapOf("value" to value)))))
+                    }
+                }))
+                ArkWebLoopback(server.port, target).use { client ->
+                    assertThat(client.verifyDocument(timeout) { "321" }).isEqualTo(value == "verified")
+                }
+            }
+        }
+        assertThat(expressions).hasSize(2)
+        expressions.forEach {
+            assertThat(it).contains("window.location.href === \"https://example.test/probe\"")
+            assertThat(it).contains("meta[name=maestro-webview-id]')?.content === \"probe\"")
+            assertThat(it).doesNotContain("window.maestro")
+            assertThat(it).doesNotContain("getContentDescription")
+        }
+    }
+
+    @Test
     fun `tap hit carries the original node and tap coordinates to the verified page`() {
         val json = ObjectMapper()
         val selector = """[data-name="first"]"""
