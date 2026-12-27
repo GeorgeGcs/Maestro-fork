@@ -12,6 +12,8 @@ import java.io.PrintStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Path
+import maestro.cli.session.HarmonyOsDevicePool
+import maestro.cli.session.HarmonyOsTouchReservation
 
 /** Claimed before logging, dependency initialization or analytics can write to stdout. */
 internal object HarmonyOsBridgeStdout {
@@ -45,6 +47,9 @@ internal interface RecorderConnection {
 
 internal interface RecorderBackend {
     fun devices(): List<String>
+    fun deviceStates(): List<Map<String, String>> = devices().map { mapOf("id" to it, "status" to "unknown") }
+    fun withTouchReservation(deviceId: String, block: (HarmonyOsTouchReservation) -> Unit): Unit =
+        throw RecorderError("UNKNOWN_METHOD", "This backend does not support direct touch reservations.")
     fun withSession(config: RecorderConfig, block: (RecorderConnection) -> Unit)
     fun recover(deviceId: String, sessionId: String): Map<String, Any?> =
         throw AgentProtocolException(AgentError("unsupported", "UNSUPPORTED_COMMAND", "This backend cannot prove resource recovery."))
@@ -84,6 +89,12 @@ internal class HarmonyOsBridgeServer(
                     if (agent.hasUnreleasedSession()) throw RecorderError("DEVICE_BUSY", "Release the agent session before using legacy bridge methods.")
                     when (request.method) {
                         "devices" -> devices(request)
+                        "deviceStates" -> {
+                            request.params.onlyFields()
+                            success(request, mapOf("devices" to backend.deviceStates()))
+                        }
+                        "touchAcquire" -> touch(request)
+                        "touchArm", "touchRelease" -> throw RecorderError("NOT_CONNECTED", "Acquire a touch reservation first.")
                         "connect" -> connect(request)
                         "disconnect" -> {
                             request.params.onlyFields()
@@ -108,6 +119,50 @@ internal class HarmonyOsBridgeServer(
     private fun dispatchAgent(request: Request) {
         agent.dispatch(request.method, request.params,
             { result -> success(request, result) }, { error -> failure(request.id, error, true) })
+    }
+
+    private fun touch(request: Request) {
+        request.params.onlyFields("deviceId")
+        val device = request.params.requiredText("deviceId")
+        if (!HarmonyOsDevicePool.validDeviceId(device)) throw RecorderError("INVALID_PARAMS", "Invalid device ID.")
+        var acknowledged = false
+        var release: Request? = null
+        try {
+            backend.withTouchReservation(device) { reservation ->
+                success(request, mapOf("deviceId" to device, "token" to reservation.token, "previous" to reservation.previous))
+                acknowledged = true
+                while (!eof) {
+                    val next = nextRequest() ?: continue
+                    try {
+                        if (next.method != "touchArm" && next.method != "touchRelease") {
+                            throw RecorderError("DEVICE_BUSY", "Release the touch recorder before issuing another request.")
+                        }
+                        next.params.onlyFields("token")
+                        if (next.params.requiredText("token") != reservation.token) {
+                            throw RecorderError("INVALID_PARAMS", "The token does not own this touch reservation.")
+                        }
+                        if (next.method == "touchArm") {
+                            reservation.arm()
+                            success(next, mapOf("armed" to true))
+                        } else {
+                            release = next
+                            reservation.finish()
+                            break
+                        }
+                    } catch (error: Exception) {
+                        if (release != null || outputFailed) throw error
+                        failure(next.id, error, next.method.startsWith("agent."))
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            if (!acknowledged) throw error
+            val pending = release
+            if (pending != null) failure(pending.id, error) else diagnostics.println(error.stackTraceToString())
+            return
+        }
+        // The reply is a handoff receipt. Both the JVM lock and the optional CI gate have closed.
+        release?.let { success(it, mapOf("released" to true)) }
     }
 
     private fun connect(request: Request) {
@@ -223,7 +278,8 @@ internal class HarmonyOsBridgeServer(
 
     private fun failure(id: Long?, error: Exception, agentRequest: Boolean = false) {
         diagnostics.println(error.stackTraceToString())
-        val code = (error as? RecorderError)?.code ?: "DEVICE_ERROR"
+        val code = (error as? RecorderError)?.code ?: (error as? AgentProtocolException)?.error?.code
+            ?: (error.cause as? AgentProtocolException)?.error?.code ?: "DEVICE_ERROR"
         val message = (error.message ?: error.javaClass.simpleName).take(4096)
         val body = if (agentRequest) HarmonyOsAgentProtocol.error(error).toMap() else mapOf("code" to code, "message" to message)
         write(mapper.writeValueAsBytes(mapOf("id" to id, "error" to body)))

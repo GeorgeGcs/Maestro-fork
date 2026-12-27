@@ -22,6 +22,30 @@ import java.util.UUID
 
 internal object HarmonyOsSessionSupport {
     enum class DeviceLockStatus { AVAILABLE, BUSY, RECOVERY_REQUIRED, UNKNOWN }
+    data class Observation(val status: DeviceLockStatus, val touchRecovery: Boolean = false)
+
+    /** One read-only view for editor selection and agent preflight. The real reservation checks again. */
+    fun observeDevice(
+        deviceId: String,
+        directory: Path = defaultLockDirectory(),
+        shared: String? = System.getenv(HarmonyOsDevicePool.STATE_DIRECTORY_ENV),
+    ): Observation = try {
+        val allocation = shared?.takeIf(String::isNotBlank)?.let { HarmonyOsDevicePool.probeAllocationGate(deviceId, Path.of(it)) }
+        val local = probeDeviceLock(deviceId, directory)
+        when {
+            allocation == DeviceLockStatus.BUSY || local == DeviceLockStatus.BUSY -> Observation(DeviceLockStatus.BUSY)
+            allocation == DeviceLockStatus.UNKNOWN || local == DeviceLockStatus.UNKNOWN -> Observation(DeviceLockStatus.UNKNOWN)
+            allocation == DeviceLockStatus.RECOVERY_REQUIRED -> Observation(DeviceLockStatus.RECOVERY_REQUIRED)
+            local == DeviceLockStatus.RECOVERY_REQUIRED -> Observation(local,
+                !HarmonyOsSessionLease.requiresRecovery(deviceId, directory) &&
+                    HarmonyOsTouchReservation.pendingOwner(deviceId, directory) != null)
+            else -> Observation(DeviceLockStatus.AVAILABLE)
+        }
+    } catch (error: Exception) {
+        if (error is InterruptedException || Thread.currentThread().isInterrupted) throw error
+        Observation(DeviceLockStatus.UNKNOWN)
+    }
+
     fun validateOptions(
         host: String? = null,
         port: Int? = null,
@@ -159,6 +183,7 @@ internal object HarmonyOsSessionSupport {
     ): T {
         val run = {
             withDeviceLock(deviceId, lockDirectory) {
+                HarmonyOsTouchReservation.requireReleased(deviceId, lockDirectory)
                 runDeviceSession(deviceId, hdc, config, lockDirectory, ownerId, block)
             }
         }
@@ -248,13 +273,15 @@ internal object HarmonyOsSessionSupport {
         val path = directory.resolve("${lockName(deviceId)}.lock")
         return try {
             if (Files.isSymbolicLink(directory) || Files.isSymbolicLink(path)) return DeviceLockStatus.UNKNOWN
-            if (Files.notExists(path)) return if (HarmonyOsSessionLease.requiresRecovery(deviceId, directory))
+            fun recoveryRequired() = HarmonyOsSessionLease.requiresRecovery(deviceId, directory) ||
+                HarmonyOsTouchReservation.pendingOwner(deviceId, directory) != null
+            if (Files.notExists(path)) return if (recoveryRequired())
                 DeviceLockStatus.RECOVERY_REQUIRED else DeviceLockStatus.AVAILABLE
             if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return DeviceLockStatus.UNKNOWN
             FileChannel.open(path, StandardOpenOption.WRITE).use { channel ->
                 val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 if (lock == null) DeviceLockStatus.BUSY else lock.use {
-                    if (HarmonyOsSessionLease.requiresRecovery(deviceId, directory)) DeviceLockStatus.RECOVERY_REQUIRED
+                    if (recoveryRequired()) DeviceLockStatus.RECOVERY_REQUIRED
                     else DeviceLockStatus.AVAILABLE
                 }
             }

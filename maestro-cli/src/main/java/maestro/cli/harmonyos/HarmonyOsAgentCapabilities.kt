@@ -20,7 +20,7 @@ internal interface AgentEnvironmentProbe {
 internal class HdcAgentEnvironmentProbe(private val hdc: HdcClient = HdcClient()) : AgentEnvironmentProbe {
     override fun devices(): List<String> = hdc.listDevices()
     override fun layoutRpcListener(deviceId: String) = hdc.probeUitestLayoutListener(deviceId, Duration.ofSeconds(2))
-    override fun lockStatus(deviceId: String) = HarmonyOsSessionSupport.probeDeviceLock(deviceId)
+    override fun lockStatus(deviceId: String) = HarmonyOsSessionSupport.observeDevice(deviceId).status
     override fun execute(deviceId: String, arguments: List<String>): String =
         HdcHarmonyOSDevice(deviceId, hdc).execute(arguments, Duration.ofSeconds(5))
 }

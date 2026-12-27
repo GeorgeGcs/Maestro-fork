@@ -11,6 +11,8 @@ import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
+import maestro.cli.session.HarmonyOsSessionSupport.DeviceLockStatus
+import maestro.cli.session.HarmonyOsTouchReservation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
@@ -38,6 +40,28 @@ internal class RecorderSnapshotBoundary(code: String, message: String) : Recorde
 
 internal class HarmonyOsRecorderBackend(private val hdc: HdcClient = HdcClient()) : RecorderBackend {
     override fun devices(): List<String> = hdc.listDevices()
+
+    override fun deviceStates(): List<Map<String, String>> {
+        val online = devices()
+        val offline = hdc.offlineDevices()
+        return (online + offline).distinct().map { device ->
+            val state = if (device in offline) "offline" else {
+                val observation = HarmonyOsSessionSupport.observeDevice(device)
+                when (observation.status) {
+                    DeviceLockStatus.AVAILABLE -> "available"
+                    DeviceLockStatus.BUSY -> "busy"
+                    DeviceLockStatus.RECOVERY_REQUIRED -> if (observation.touchRecovery) "touchRecovery" else "recovery"
+                    DeviceLockStatus.UNKNOWN -> "unknown"
+                }
+            }
+            mapOf("id" to device, "status" to state)
+        }
+    }
+
+    override fun withTouchReservation(deviceId: String, block: (HarmonyOsTouchReservation) -> Unit) {
+        val selected = HarmonyOsSessionSupport.selectDevice(deviceId, hdc)
+        HarmonyOsTouchReservation.withReservation(selected, hdc, block = block)
+    }
 
     override fun withSession(config: RecorderConfig, block: (RecorderConnection) -> Unit) {
         val selected = HarmonyOsSessionSupport.selectDevice(config.deviceId, hdc)

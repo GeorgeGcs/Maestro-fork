@@ -8,6 +8,19 @@ import java.time.Duration
 
 class HdcClientTest {
     @Test
+    fun `verbose devices are diagnostic only and never make an offline target selectable`() {
+        val hdc = HdcClient("hdc", HdcCommandRunner { args, _ ->
+            val result = if (args.last() == "-v")
+                "USB-1 USB Offline info\nerror USB Offline\nUSB-1 USB Offline\nA TCP Connected name\n192.0.2.1:8710 TCP Offline\n"
+            else "A\n"
+            HdcCommandResult(0, result, "")
+        })
+        assertThat(hdc.offlineDevices()).containsExactly("USB-1", "192.0.2.1:8710")
+        assertThat(hdc.listDevices()).containsExactly("A")
+        assertThat(HdcClient("hdc", HdcCommandRunner { _, _ -> HdcCommandResult(1, "", "unsupported") }).offlineDevices()).isEmpty()
+    }
+
+    @Test
     fun `empty device output is an empty list`() {
         listOf("", "  \r\n", "[Empty]\r\n").forEach { output ->
             assertThat(client(output).listDevices()).isEmpty()

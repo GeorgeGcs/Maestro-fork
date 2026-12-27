@@ -53,6 +53,23 @@ class HdcClient(
         return parseDeviceList(result.stdout)
     }
 
+    /** Additional picker information only. Never add a selectable device based on verbose output. */
+    fun offlineDevices(): Set<String> {
+        val result = try {
+            execute(listOf("list", "targets", "-v"), minOf(Duration.ofSeconds(4), commandTimeout),
+                category = HdcCommandCategory.LIST_TARGETS)
+        } catch (_: HdcCommandException) {
+            return emptySet() // Older host tools may not implement verbose listings.
+        }
+        if (result.stderr.isNotBlank()) return emptySet()
+        return result.stdout.lineSequence().mapNotNull { line ->
+            val parts = line.trim().split(Regex("\\s+"), limit = 4)
+            if (parts.size >= 3 && parts[1].uppercase() in setOf("USB", "TCP", "UART") &&
+                parts[2].equals("offline", ignoreCase = true) &&
+                deviceIdPattern.matches(parts[0]) && parts[0].lowercase() !in diagnosticTokens) parts[0] else null
+        }.toSet()
+    }
+
     fun selectDevice(requestedId: String? = null): String {
         if (requestedId != null) validateDeviceId(requestedId)
         val devices = listDevices()

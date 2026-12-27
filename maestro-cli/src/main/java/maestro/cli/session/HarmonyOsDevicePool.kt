@@ -105,6 +105,21 @@ internal object HarmonyOsDevicePool {
      * hold it for the session, including while the lower-level driver writes its cleanup receipt.
      */
     fun <T> withAllocationGate(deviceId: String, directory: Path, attempt: CiAttempt? = null, block: () -> T): T {
+        return allocationGate(deviceId, directory, attempt, create = true, block)
+    }
+
+    /** A picker must not create reservations or report an inaccessible state directory as free. */
+    fun probeAllocationGate(deviceId: String, directory: Path): HarmonyOsSessionSupport.DeviceLockStatus = try {
+        allocationGate(deviceId, directory, null, create = false) { HarmonyOsSessionSupport.DeviceLockStatus.AVAILABLE }
+    } catch (failure: AgentProtocolException) {
+        when (failure.error.code) {
+            "DEVICE_BUSY" -> HarmonyOsSessionSupport.DeviceLockStatus.BUSY
+            "DEVICE_RECOVERY_REQUIRED" -> HarmonyOsSessionSupport.DeviceLockStatus.RECOVERY_REQUIRED
+            else -> HarmonyOsSessionSupport.DeviceLockStatus.UNKNOWN
+        }
+    }
+
+    private fun <T> allocationGate(deviceId: String, directory: Path, attempt: CiAttempt?, create: Boolean, block: () -> T): T {
         if (ciOwnsGate(deviceId, directory, attempt)) return block()
         val path = directory.toAbsolutePath().normalize().resolve("${HarmonyOsSessionSupport.lockName(deviceId)}.ci.lock")
         try {
@@ -112,7 +127,9 @@ internal object HarmonyOsDevicePool {
         } catch (_: Exception) {
             throw unavailable("DEVICE_STATE_UNKNOWN", "Shared device reservation lock path could not be verified.")
         }
-        val options = mutableSetOf<OpenOption>(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        if (!create && Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return block()
+        val options = mutableSetOf<OpenOption>(StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        if (create) options.add(StandardOpenOption.CREATE)
         if (File.separatorChar == '\\') {
             options += setOf(ExtendedOpenOption.NOSHARE_READ, ExtendedOpenOption.NOSHARE_WRITE, ExtendedOpenOption.NOSHARE_DELETE)
         }
