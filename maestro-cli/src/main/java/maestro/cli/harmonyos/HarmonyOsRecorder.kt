@@ -557,6 +557,14 @@ internal class HarmonyOsRecorder(
         return root
     }
 
+    private val flutterSurface = Regex("oh_flutter_[0-9]+")
+
+    private fun virtualRoot(parent: TreeNode?, type: String?): Boolean = when (parent?.attributes?.get("class")) {
+        "Web" -> type == "rootWebArea"
+        "XComponent" -> type == "root" && flutterSurface.matches(parent.attributes["resource-id"].orEmpty())
+        else -> false
+    }
+
     /**
      * UITest merges the app with the system status bar. Its clock/network text can
      * change during capture. Exclude only a recognized, non-overlapping status
@@ -571,7 +579,7 @@ internal class HarmonyOsRecorder(
         val excludedBounds = mutableListOf<Bounds>()
         fun overlaps(a: Bounds, b: Bounds): Boolean =
             a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-        fun visit(node: TreeNode, id: String, parentBundle: String?, parentType: String?, parentIsWebDocument: Boolean): TreeNode {
+        fun visit(node: TreeNode, id: String, parentBundle: String?, parent: TreeNode?, virtualParent: Boolean): TreeNode {
             val bounds = node.toUiElementOrNull()?.bounds
             if (appBounds.isNotEmpty() && bounds != null && bounds.width > 0 && bounds.height > 0 &&
                 node.attributes["bundleName"] == "com.ohos.sceneboard" &&
@@ -584,15 +592,15 @@ internal class HarmonyOsRecorder(
             }
             val bundle = node.attributes["bundleName"]?.takeIf { it.isNotBlank() } ?: parentBundle
             val type = node.attributes["class"]
-            val webDocument = bundle == config.appId && parentBundle == config.appId &&
-                (parentIsWebDocument || (parentType == "Web" && type == "rootWebArea"))
-            // UITest can reallocate these opaque references for every read of ArkWeb's accessibility
-            // document. Keep the original tree for matching and diagnostics, and every hit-test field here.
-            val attributes = if (webDocument && ("accessibilityId" in node.attributes || "hashcode" in node.attributes)) {
+            val virtual = bundle == config.appId && parentBundle == config.appId &&
+                (virtualParent || virtualRoot(parent, type))
+            // UITest can reissue these handles on every read of an ArkWeb or Flutter subtree.
+            // Only the comparison copy changes. The host, hit-test data and raw snapshot stay intact.
+            val attributes = if (virtual && ("accessibilityId" in node.attributes || "hashcode" in node.attributes)) {
                 node.attributes.toMutableMap().apply { remove("accessibilityId"); remove("hashcode") }
             } else node.attributes
             return node.copy(attributes = attributes, children = node.children.mapIndexed { index, child ->
-                visit(child, "$id.$index", bundle, type, webDocument)
+                visit(child, "$id.$index", bundle, node, virtual)
             })
         }
         return ScopedHierarchy(visit(root, "0", null, null, false), excludedIds, excludedBounds)

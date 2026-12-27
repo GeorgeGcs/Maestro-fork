@@ -418,6 +418,71 @@ class HarmonyOsRecorderTest {
         }
     }
 
+    private fun flutterLayout(
+        read: Int, hostId: String = "oh_flutter_1", host: String = "XComponent", type: String = "root",
+        hostHandle: Int = 13, target: Map<String, String> = emptyMap(),
+    ): TreeNode {
+        fun element(type: String, fields: Map<String, String>, vararg children: Map<String, Any>): Map<String, Any> =
+            mapOf("attributes" to (mapOf("type" to type, "hostWindowId" to "39", "bounds" to "[1,5][79,110]") + fields),
+                "children" to children.toList())
+        fun handles(handle: Int) = mapOf("accessibilityId" to handle.toString(), "hashcode" to "39:$handle")
+        val button = element("Button", handles(read + 1000) + mapOf("text" to "Add once", "enabled" to "true") + target)
+        val surface = element(host, handles(hostHandle) + mapOf("id" to hostId), element(type, handles(read), button))
+        return UitestLayoutParser().parse(mapper.writeValueAsString(
+            listOf(element("root", mapOf("bundleName" to "org.example.recorder"), surface))))
+    }
+
+    @Test
+    fun `flutter virtual handles may change between snapshot and text selection`() = fixture { recorder, device, _ ->
+        // Keep first-use JSON mapper initialization outside the fixture's 500 ms capture budget.
+        val frames = listOf(flutterLayout(1), flutterLayout(2))
+        device.queryTree = { frames[it % frames.size] }
+        val before = device.reads
+        val snapshot = json(recorder.snapshot())
+        assertThat(device.reads - before).isEqualTo(3)
+        val selected = snapshot["nodes"].single { it["text"].asText() == "Add once" }
+        val result = json(recorder.action(nodeAction("assertVisible", snapshot, selected["nodeId"].asText())))
+        val yaml = result["yaml"].asText()
+        assertThat(yaml).contains("Add once")
+        assertThat(yaml.contains("oh_flutter_1")).isFalse()
+        assertThat(device.commands).isEmpty()
+    }
+
+    @Test
+    fun `flutter handle exception requires a known surface and the same owner`() {
+        val cases = listOf<(Int) -> TreeNode>(
+            { flutterLayout(it, hostId = "oh_flutter_1_extra") }, { flutterLayout(it, hostId = "canvas") },
+            { flutterLayout(it, host = "Stack") }, { flutterLayout(it, type = "Column") },
+            { flutterLayout(it, target = mapOf("bundleName" to "other.app")) }, { flutterLayout(it, hostHandle = it) })
+        for (layout in cases) fixture { recorder, device, _ ->
+            val before = layout(1)
+            device.queryTree = { before }
+            val snapshot = json(recorder.snapshot())
+            device.queryTree = { layout(2) }
+            val node = snapshot["nodes"].single { it["text"].asText() == "Add once" }
+            assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", snapshot, node["nodeId"].asText())) }.code)
+                .isEqualTo("STALE_SNAPSHOT")
+            assertThat(device.commands).isEmpty()
+        }
+    }
+
+    @Test
+    fun `flutter window focus semantics and geometry are still compared before a tap`() {
+        for (change in listOf("hostWindowId" to "40", "focused" to "true", "enabled" to "false",
+            "accessibilityText" to "Updated", "bounds" to "[1,6][79,110]", "id" to "new", "text" to "Add again")) {
+            fixture { recorder, device, _ ->
+                val before = flutterLayout(1)
+                device.queryTree = { before }
+                val snapshot = json(recorder.snapshot())
+                device.queryTree = { flutterLayout(2, target = mapOf(change)) }
+                val node = snapshot["nodes"].single { it["text"].asText() == "Add once" }
+                assertThat(assertThrows<RecorderError> { recorder.action(nodeAction("tapOn", snapshot, node["nodeId"].asText())) }.code)
+                    .isEqualTo("STALE_SNAPSHOT")
+                assertThat(device.commands).isEmpty()
+            }
+        }
+    }
+
     @Test
     fun `continuous application changes exhaust the snapshot budget and discard the previous snapshot`() = fixture { recorder, device, _ ->
         val previous = json(recorder.snapshot())
