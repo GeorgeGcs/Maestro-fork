@@ -3,6 +3,7 @@ package maestro.harmonyos.layout
 import com.google.common.truth.Truth.assertThat
 import com.fasterxml.jackson.databind.ObjectMapper
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
+import maestro.harmonyos.driver.layoutReadBudget
 import maestro.harmonyos.driver.StepTransport
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,46 @@ class LayoutBackendTest {
         val error = assertThrows(HdcException::class.java) { device.connect() }
         assertThat(error).hasMessageThat().contains("explicit_forward_unavailable")
         assertThat(fixture.dumps).isEqualTo(0)
+    }
+
+    @Test
+    fun `strict RPC uses only the unspent deadline and optional RPC still reserves the fallback`() {
+        val short = Duration.ofMillis(700)
+        assertThat(layoutReadBudget(short, required = true)).isEqualTo(short)
+        assertThat(layoutReadBudget(short, required = false)).isEqualTo(Duration.ofMillis(350))
+        assertThat(layoutReadBudget(Duration.ofSeconds(15), required = true)).isEqualTo(Duration.ofSeconds(4))
+        assertThat(layoutReadBudget(Duration.ofSeconds(15), required = false)).isEqualTo(Duration.ofSeconds(2))
+    }
+
+    @Test
+    fun `a slow required layout can finish within the caller budget without a fallback or replay`() {
+        listener().use { server ->
+            val fixture = HdcFixture(server.localPort)
+            val device = fixture.device(requireLayoutRpc = true)
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val peer = executor.submit {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5000
+                        val input = socket.getInputStream()
+                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                        // Beyond the fallback policy's 2 s cap, within the original 4 s request.
+                        Thread.sleep(2250)
+                        socket.getOutputStream().write("""{"result":{"attributes":{"text":"Late"},"children":[]}}""".toByteArray())
+                        check(input.read() == -1) { "Unexpected extra request" }
+                    }
+                }
+                device.connect()
+                val sample = device.hierarchy(budget)
+                assertThat(sample.attributes["text"]).isEqualTo("Late")
+                assertThat(fixture.dumps).isEqualTo(0)
+                device.disconnect()
+                peer.get(5, TimeUnit.SECONDS)
+            } finally {
+                device.disconnect()
+                executor.shutdownNow()
+            }
+        }
     }
 
     @ParameterizedTest

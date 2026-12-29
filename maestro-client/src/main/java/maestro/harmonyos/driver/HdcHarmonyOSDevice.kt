@@ -35,6 +35,12 @@ class HarmonyOSCommandException(
     cause: Throwable? = null,
 ) : HdcException("$message\n${stdout.trim()}\n${stderr.trim()}".trim(), cause)
 
+// A fallback dump needs its share of the deadline only if it can actually run.
+// Strict mode allows one bounded read, never a second UI action or a fresh deadline.
+internal fun layoutReadBudget(remaining: Duration, required: Boolean): Duration =
+    if (required) minOf(remaining, Duration.ofSeconds(4))
+    else minOf(remaining.dividedBy(2), Duration.ofSeconds(2))
+
 /**
  * UITest command reference:
  * https://github.com/openharmony/testfwk_arkxtest/blob/f59296c77aac5037a9335c317af58de3a0c22ecb/uitest/server/server_main.cpp
@@ -57,7 +63,12 @@ class HdcHarmonyOSDevice(
     internal fun hasUnconfirmedWork(): Boolean = hdc.hasUnconfirmedWork()
 
     internal fun logLayoutBackend() {
-        logger.info("HarmonyOS layout backend={} reason={}", if (layoutChannel == null) "hdc" else "rpc", layoutReason)
+        val backend = when {
+            layoutChannel != null -> "rpc"
+            requireLayoutRpc -> "unavailable"
+            else -> "hdc"
+        }
+        logger.info("HarmonyOS layout backend={} reason={}", backend, layoutReason)
     }
     private var displayRpcUnsupported = false
     private var reportedArkWebSource: String? = null
@@ -421,7 +432,7 @@ class HdcHarmonyOSDevice(
         val query = trace?.query()
         var route = if (rpcMissingAccessibility) "rpc_missing_accessibility" else "direct"
         layoutChannel?.takeUnless { rpcMissingAccessibility }?.let { channel ->
-            val rpcBudget = minOf(timeout.dividedBy(2), Duration.ofSeconds(2))
+            val rpcBudget = layoutReadBudget(remainingBudget(deadline, timeout), requireLayoutRpc)
             if (rpcBudget >= Duration.ofMillis(1)) {
                 try {
                     val tree = channel.snapshot(rpcBudget)
@@ -437,6 +448,9 @@ class HdcHarmonyOSDevice(
                     trace?.record("layout=$query rpc=missing_accessibility")
                     return@let
                 } catch (error: HdcException) {
+                    if (error is HdcTimeoutException) {
+                        logger.info("UITest layout read timed out budgetMs={} required={}", rpcBudget.toMillis(), requireLayoutRpc)
+                    }
                     disableLayoutRpc(channel, error)
                 } catch (error: UitestLayoutException) {
                     disableLayoutRpc(channel, error)
