@@ -37,6 +37,8 @@ class HarmonyOSFlowIntegrationTest {
             assertThat(flow.device.tapCount).isEqualTo(3)
             assertThat(flow.device.launchedApps).containsExactly(APP_ID)
             assertThat(flow.device.stoppedApps).containsExactly(APP_ID)
+            assertThat(flow.device.combinedFocusQueries).isGreaterThan(0)
+            assertThat(flow.device.standaloneProcessQueries).isEqualTo(0)
             assertThat(flow.device.state).isEqualTo(SimulatedHarmonyOSDevice.State.RESULT)
             assertThat(flow.device.remoteFiles).isEmpty()
 

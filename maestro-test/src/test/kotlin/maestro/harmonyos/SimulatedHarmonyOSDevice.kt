@@ -25,6 +25,10 @@ internal class SimulatedHarmonyOSDevice(
         private set
     var layoutCount = 0
         private set
+    var combinedFocusQueries = 0
+        private set
+    var standaloneProcessQueries = 0
+        private set
     var tapCount = 0
         private set
     val inputValues = mutableListOf<String>()
@@ -76,17 +80,27 @@ internal class SimulatedHarmonyOSDevice(
         }
     }
 
+    private fun windowTable() = "WindowName DisplayId Pid WinId Type ZOrd [ x y w h ]\n" +
+        if (foregroundApp != null) "Fixture 0 123 12 1 102 [ 0 0 $WIDTH $HEIGHT ]\nFocus window: 12\n"
+        else "Focus window: -1\n"
+
+    private fun processTable() = "PID NAME\n" + (foregroundApp?.let { "123 $it\n" } ?: "")
+
     private fun execute(arguments: List<String>): HdcCommandResult = when {
+        arguments.size == 3 && arguments.take(2) == listOf("sh", "-c") -> {
+            // Model only the exact focus query. Never evaluate a device shell script on the host.
+            val match = FOCUS_QUERY.matchEntire(arguments[2]) ?: error("Unexpected device shell command")
+            combinedFocusQueries++
+            hostSuccess(windowTable() + "\n" + match.groupValues[1] + "\n" + processTable())
+        }
         arguments == listOf("hidumper", "-s", "DisplayManagerService", "-a", "-a") -> hostSuccess(
             "[SCREEN SESSION]\nDisplayId: 0\nactiveModes<id, W, H, RS>: 0, $WIDTH, $HEIGHT, 60\nRotation: 0\n",
         )
-        arguments == listOf("hidumper", "-s", "WindowManagerService", "-a", "-a") -> hostSuccess(
-            "WindowName DisplayId Pid WinId Type ZOrd [ x y w h ]\n" + if (foregroundApp != null) {
-                "Fixture 0 123 12 1 102 [ 0 0 $WIDTH $HEIGHT ]\nFocus window: 12\n"
-            } else "Focus window: -1\n",
-        )
-        arguments == listOf("ps", "-A", "-o", "PID,NAME") ->
-            hostSuccess("PID NAME\n" + (foregroundApp?.let { "123 $it\n" } ?: ""))
+        arguments == listOf("hidumper", "-s", "WindowManagerService", "-a", "-a") -> hostSuccess(windowTable())
+        arguments == listOf("ps", "-A", "-o", "PID,NAME") -> {
+            standaloneProcessQueries++
+            hostSuccess(processTable())
+        }
         arguments == listOf("date", "+%s%3N") -> hostSuccess(System.currentTimeMillis().toString())
         arguments.take(2) == listOf("hisysevent", "-l") -> hostSuccess()
         arguments.take(2) == listOf("aa", "force-stop") -> {
@@ -275,6 +289,9 @@ internal class SimulatedHarmonyOSDevice(
     private fun hostSuccess(stdout: String = "") = HdcCommandResult(0, stdout, "")
 
     companion object {
+        private val FOCUS_QUERY = Regex(
+            """hidumper -s WindowManagerService -a -a && printf '\\n(MAESTRO_FOCUS_[a-f0-9]{32})\\n' && ps -A -o PID,NAME""",
+        )
         const val DEVICE_ID = "simulated-harmonyos-device"
         const val WIDTH = 400
         const val HEIGHT = 800
