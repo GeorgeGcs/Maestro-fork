@@ -373,6 +373,60 @@ class HarmonyOSRecoveryJournalTest {
         } finally { if (child.isAlive) child.destroyForcibly().waitFor() }
     }
 
+    @Test fun `late console exit in the cleanup call is confirmed without redispatching the operation`() {
+        val child = ProcessBuilder(HdcProcessTestChild.command("sleep", directory.resolve("cleanup-child.pid").toString())).start()
+        val identity = HarmonyOSRecoveryJournal.HostProcess(child.pid(), child.info().startInstant().orElseThrow().toString())
+        var stopper: Thread? = null
+        try {
+            create().use { journal ->
+                val remote = FakeRemote(file())
+                val hdc = HdcClient("fake", HdcCommandRunner { command, timeout ->
+                    if (!command.last().contains("MAESTRO_RECOVERY_")) {
+                        journal.hostCall(allowSealed = true) { observe -> observe(identity) }
+                        stopper = Thread {
+                            Thread.sleep(200)
+                            child.destroyForcibly().waitFor()
+                        }.apply { start() }
+                    }
+                    remote.run(command, timeout)
+                }).withRecoveryJournal(journal)
+                hdc.shell("fixture-target", listOf("uitest", "dumpLayout"))
+                journal.seal()
+                val result = journal.recover(hdc, Duration.ofSeconds(4), hostProcessGrace = Duration.ofSeconds(3))
+                assertThat(result.state).isEqualTo("complete")
+                assertThat(remote.dispatched).isEqualTo(1)
+                assertThat(remote.cleanup).hasSize(1)
+                val state = mapper.readTree(file().toFile())
+                assertThat(state["rootRemoved"].asBoolean()).isTrue()
+                assertThat(state["hostCalls"].all { it["stopped"].asBoolean() }).isTrue()
+            }
+        } finally {
+            stopper?.join(3000)
+            if (child.isAlive) child.destroyForcibly().waitFor()
+        }
+    }
+
+    @Test fun `a cleanup response alone cannot release a host process which remains alive`() {
+        val current = ProcessHandle.current()
+        val identity = HarmonyOSRecoveryJournal.HostProcess(current.pid(), current.info().startInstant().orElseThrow().toString())
+        create().use { journal ->
+            val remote = FakeRemote(file())
+            val hdc = HdcClient("fake", HdcCommandRunner { command, timeout ->
+                if (!command.last().contains("MAESTRO_RECOVERY_")) {
+                    journal.hostCall(allowSealed = true) { observe -> observe(identity) }
+                }
+                remote.run(command, timeout)
+            }).withRecoveryJournal(journal)
+            hdc.shell("fixture-target", listOf("uitest", "dumpLayout"))
+            journal.seal()
+            val result = journal.recover(hdc, Duration.ofSeconds(2), hostProcessGrace = Duration.ofMillis(60))
+            assertThat(result.state).isEqualTo("unknown")
+            assertThat(result.issues.map { it.code }).contains("HOST_PROCESS_UNCONFIRMED")
+            assertThat(remote.cleanup).hasSize(1)
+            assertThat(current.isAlive).isTrue()
+        }
+    }
+
     @Test fun `ownership corruption is rejected before any recovery action`() {
         create().close()
         val tree = mapper.readTree(file().toFile()) as com.fasterxml.jackson.databind.node.ObjectNode

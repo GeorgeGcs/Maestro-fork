@@ -361,24 +361,32 @@ class HarmonyOSRecoveryJournal private constructor(
             }
             if (changed) persist()
         }
-        refreshHostCalls()
-        // A finite HDC client may finish just before its console child exits. Recheck only
-        // identities already in the durable journal, within the existing cleanup budget.
-        // Missing identities and processes that remain alive still require explicit recovery.
-        val hostDeadline = minOf(deadline, System.nanoTime() + hostProcessGrace.toNanos())
-        while (state.hostCalls.any { !it.stopped } &&
-            state.hostCalls.none { !it.stopped && it.processes.isEmpty() } && System.nanoTime() < hostDeadline) {
-            val waitNanos = minOf(hostDeadline - System.nanoTime(), 50_000_000L)
-            if (waitNanos <= 0) break
-            try {
-                java.util.concurrent.TimeUnit.NANOSECONDS.sleep(waitNanos)
-            } catch (error: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return report(listOf(RecoveryIssue("RECOVERY_INTERRUPTED", "Native process confirmation was interrupted.")))
-            }
+        // Cleanup runs HDC too. A console child can still be exiting after the last
+        // successful cleanup response. Share a single wait allowance between both
+        // checks and never extend the overall recovery deadline or signal a process.
+        var graceLeft = hostProcessGrace.toNanos()
+        fun confirmHostCalls(): Boolean {
+            if (state.hostCalls.all { it.stopped }) return true
+            val started = System.nanoTime()
+            val hostDeadline = minOf(deadline, started + graceLeft)
             refreshHostCalls()
+            while (state.hostCalls.any { !it.stopped }) {
+                if (state.hostCalls.any { !it.stopped && it.processes.isEmpty() }) return false
+                val waitNanos = minOf(hostDeadline - System.nanoTime(), 50_000_000L)
+                if (waitNanos <= 0) return false
+                try {
+                    java.util.concurrent.TimeUnit.NANOSECONDS.sleep(waitNanos)
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    problems += RecoveryIssue("RECOVERY_INTERRUPTED", "Native process confirmation was interrupted.")
+                    return false
+                }
+                refreshHostCalls()
+            }
+            graceLeft = (graceLeft - (System.nanoTime() - started)).coerceAtLeast(0L)
+            return true
         }
-        if (state.hostCalls.any { !it.stopped }) return report()
+        if (!confirmHostCalls()) return report(problems)
         if (cleanupForward) state.layoutForward?.let { forward ->
             try {
                 hdc.recoverUitestLayoutForward(this, forward, ::remaining)
@@ -472,6 +480,7 @@ class HarmonyOSRecoveryJournal private constructor(
             if (error is InterruptedException) Thread.currentThread().interrupt()
             problems += RecoveryIssue("RECOVERY_QUERY_FAILED", error.message ?: error.javaClass.simpleName)
         }
+        if (problems.isEmpty()) confirmHostCalls()
         return report(problems)
     }
 
