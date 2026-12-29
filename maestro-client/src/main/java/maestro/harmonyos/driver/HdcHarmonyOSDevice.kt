@@ -64,8 +64,10 @@ class HdcHarmonyOSDevice(
     private val arkWeb = arkWebPort?.let { ArkWebLoopback(it, arkWebTarget) }
     private var arkWebWindow: String? = null
     private var verifiedArkWebLayout: VerifiedArkWebLayout? = null
+    private var splitFocusQueries = false
 
     override fun disconnect() {
+        splitFocusQueries = false
         rpcMissingAccessibility = false
         layoutChannel?.close()
         layoutChannel = null
@@ -102,11 +104,44 @@ class HdcHarmonyOSDevice(
 
     override fun hasAppFocus(appId: String, timeout: Duration): Boolean {
         val deadline = System.nanoTime() + timeout.toNanos()
-        val windows = diagnostic(listOf("hidumper", "-s", "WindowManagerService", "-a", "-a"), timeout)
-        val pid = HarmonyOSWindowState(windows).focusedPid() ?: return false
+        // Read both tables in order in one HDC round trip. No user input is interpolated.
+        // Each sample has its own delimiter and exit status. Never reuse a PID across polls.
+        if (!splitFocusQueries) {
+            val separator = "MAESTRO_FOCUS_" + UUID.randomUUID().toString().replace("-", "")
+            val query = "hidumper -s WindowManagerService -a -a && printf '\\n$separator\\n' && ps -A -o PID,NAME"
+            val output = try {
+                executeWithReceipt(listOf("sh", "-c", query), timeout, true, HdcCommandCategory.SERVICE_QUERY)
+            } catch (error: HarmonyOSCommandException) {
+                // Only a confirmed rejection of the compound query permits the compatibility path.
+                if (error.remoteExitCode == null || error.remoteExitCode == 0 || hasUnconfirmedWork()) throw error
+                null
+            }
+            if (output != null) {
+                val parts = output.split("\n$separator\n", limit = 3)
+                if (parts.size == 2) return focusMatches(appId, parts[0], parts[1])
+                if (parts.size > 2) throw HarmonyOSWindowFormatException("Ambiguous focus inventory.")
+            }
+            splitFocusQueries = true
+            StepTransport.active()?.record("focus=separate_queries")
+        }
+        val windows = diagnostic(listOf("hidumper", "-s", "WindowManagerService", "-a", "-a"), remainingBudget(deadline, timeout))
         val processes = diagnostic(listOf("ps", "-A", "-o", "PID,NAME"), remainingBudget(deadline, timeout))
-        return processes.lineSequence().map { it.trim().split(Regex("\\s+"), limit = 2) }
-            .any { it.size == 2 && it[0] == pid && (it[1] == appId || it[1].startsWith("$appId:")) }
+        return focusMatches(appId, windows, processes)
+    }
+
+    private fun focusMatches(appId: String, windows: String, processes: String): Boolean {
+        val pid = HarmonyOSWindowState(windows).focusedPid() ?: return false
+        val whitespace = Regex("\\s+")
+        val lines = processes.trim().lineSequence()
+        if (lines.first().trim().split(whitespace) != listOf("PID", "NAME")) {
+            throw HarmonyOSWindowFormatException("Cannot verify foreground process table.")
+        }
+        val owners = lines.drop(1).map { it.trim().split(whitespace, limit = 2) }.filter { it[0] == pid }.toList()
+        if (owners.size > 1 || owners.any { it.size != 2 }) {
+            throw HarmonyOSWindowFormatException("Ambiguous foreground process owner.")
+        }
+        val owner = owners.singleOrNull()?.get(1) ?: return false
+        return owner == appId || owner.startsWith("$appId:")
     }
 
     override fun keyboardVisible(timeout: Duration): Boolean =
@@ -547,6 +582,7 @@ class HdcHarmonyOSDevice(
     private fun diagnostic(arguments: List<String>, timeout: Duration): String = executeWithReceipt(arguments, timeout, true)
 
     private fun executeWithReceipt(arguments: List<String>, timeout: Duration, readOnly: Boolean,
+                                   category: HdcCommandCategory = HdcCommandCategory.shell(arguments),
                                    onStatus: ((String) -> Unit)? = null): String {
         checkInterrupted()
         require(arguments.isNotEmpty()) { "A device command is required" }
@@ -559,7 +595,6 @@ class HdcHarmonyOSDevice(
             "; __maestro_status=\$?; printf '\\n${marker}%s\\n' \"\$__maestro_status\"; exit \"\$__maestro_status\""
         var transportFailure: HdcCommandException? = null
         val result = try {
-            val category = HdcCommandCategory.shell(arguments)
             if (readOnly) hdc.shellDiagnostic(deviceId, script, timeout, category)
             else hdc.shellFinite(deviceId, listOf("sh", "-c", script), timeout, HdcClient.finiteCommand(arguments), category)
         } catch (error: HdcCommandException) {

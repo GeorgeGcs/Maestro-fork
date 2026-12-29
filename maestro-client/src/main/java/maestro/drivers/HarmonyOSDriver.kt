@@ -24,6 +24,7 @@ import maestro.harmonyos.layout.HarmonyOSLayoutStability
 import maestro.harmonyos.driver.HarmonyOSHap
 import maestro.harmonyos.driver.HarmonyOSHostFrameRecording
 import maestro.harmonyos.driver.HarmonyOSScreenFrame
+import maestro.harmonyos.driver.StepTransport
 import maestro.harmonyos.driver.HarmonyOSWebCheck
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.driver.requireIdentifier
@@ -164,13 +165,14 @@ class HarmonyOSDriver(
         launchArguments.forEach { (key, value) ->
             arguments += HarmonyOSCommandInputs.launchArgument(key, value)
         }
+        val dispatch = System.nanoTime()
         aa(arguments, "start ability successfully.")
-        awaitAppFocus(appId, if (launchArguments.isEmpty()) arguments else null)
+        val dispatched = System.nanoTime()
+        awaitAppFocus(appId, if (launchArguments.isEmpty()) arguments else null, dispatched, dispatched - dispatch)
         activeAppId = appId
     }
 
-    private fun awaitAppFocus(appId: String, reactivation: List<String>?) {
-        val started = System.nanoTime()
+    private fun awaitAppFocus(appId: String, reactivation: List<String>?, started: Long, dispatchNanos: Long) {
         val wait = minOf(config.commandTimeout, Duration.ofSeconds(12)).toNanos()
         val deadline = started + wait
         var lastFocused: Boolean? = null
@@ -178,6 +180,14 @@ class HarmonyOSDriver(
         var readErrors = 0
         var observed = 0
         var reactivated = false
+        var firstFocusedMs: Long? = null
+        fun report(stable: Boolean) {
+            StepTransport.active()?.record(
+                "launch=focus dispatchMs=${dispatchNanos / 1_000_000} firstFocusMs=${firstFocusedMs ?: "missing"} " +
+                    "waitMs=${(System.nanoTime() - started) / 1_000_000} samples=$observed timeouts=$timeouts " +
+                    "readErrors=$readErrors reactivated=$reactivated stable=$stable",
+            )
+        }
 
         fun pollUntil(until: Long): Boolean {
             while (true) {
@@ -203,7 +213,11 @@ class HarmonyOSDriver(
                     }
                 }
                 if (focused != null) observed++
-                if (focused == true && lastFocused == true) return true
+                if (focused == true && firstFocusedMs == null) firstFocusedMs = (System.nanoTime() - started) / 1_000_000
+                if (focused == true && lastFocused == true) {
+                    report(true)
+                    return true
+                }
                 lastFocused = focused
                 if (!pause(probeDeadline)) return false
             }
@@ -221,6 +235,7 @@ class HarmonyOSDriver(
             }
         }
         if (pollUntil(deadline)) return
+        report(false)
         val reason = if (lastFocused == false) {
             "Application $appId did not acquire window focus after aa start."
         } else {

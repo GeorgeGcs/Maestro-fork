@@ -144,6 +144,31 @@ class HdcHarmonyOSDeviceTest {
     }
 
     @Test
+    fun `focus uses one fresh sample per poll and rejects conflicting owners`() {
+        var calls = 0
+        var table = "PID NAME\n20165 org.example.demo"
+        val device = device { command, _ ->
+            calls++
+            val separator = Regex("MAESTRO_FOCUS_[a-f0-9]{32}").find(command.last())!!.value
+            assertThat(command.last()).doesNotContain("org.example.demo")
+            val output = """
+                WindowName DisplayId Pid WinId Type Mode Flag ZOrd Orientation [ x y w h ]
+                App 0 20165 68 1 1 0 102 0 [ 0 0 1272 2756 ]
+                Focus window: 68
+            """.trimIndent()
+            HdcCommandResult(0, "$output\n$separator\n$table\n${marker(command)}0\n", "")
+        }
+        assertThat(device.hasAppFocus("org.example.demo", TIMEOUT)).isTrue()
+        table = "PID NAME\n20165 org.example.demo2"
+        assertThat(device.hasAppFocus("org.example.demo", TIMEOUT)).isFalse()
+        table += "\n20165 org.example.demo"
+        assertThrows(HarmonyOSWindowFormatException::class.java) { device.hasAppFocus("org.example.demo", TIMEOUT) }
+        table = "unrecognized"
+        assertThrows(HarmonyOSWindowFormatException::class.java) { device.hasAppFocus("org.example.demo", TIMEOUT) }
+        assertThat(calls).isEqualTo(4)
+    }
+
+    @Test
     fun `focus follows the window owner rather than the presence of the target process`() {
         var focus = 13
         val device = device { command, _ ->
