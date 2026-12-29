@@ -27,6 +27,77 @@ class HarmonyOsAgentAttemptStoreTest {
     @TempDir lateinit var root: Path
     private val mapper = jacksonObjectMapper()
 
+    @Test fun `successful command and transport share one revision after the durable start checkpoint`() {
+        val attempt = register()
+        val id = attempt.startStep("flow.yaml", 0, "TapCommand", true)
+        fun state() = mapper.readTree(attempt.directory.resolve("state.json").toFile())
+        val before = state()
+        assertThat(before["result"]["data"]["effects"].asText()).isEqualTo("possible")
+        assertThat(before["evidence"]["data"]["entries"][0]["status"].asText()).isEqualTo("unknown")
+        val events = listOf("step=1 input=1 kind=INPUT_TAP hdc=requested", "step=1 input=1 kind=INPUT_TAP receipt=confirmed")
+        attempt.finishPassedStep(id, events)
+        val after = state()
+        val revision = before["evidence"]["revision"].asLong() + 1
+        assertThat(after["result"]["revision"].asLong()).isEqualTo(revision)
+        assertThat(after["evidence"]["revision"].asLong()).isEqualTo(revision)
+        val entry = after["evidence"]["data"]["entries"][0]
+        assertThat(entry["status"].asText()).isEqualTo("passed")
+        val attachment = entry["evidence"].single()
+        val file = attempt.directory.resolve("transport-$id.log")
+        assertThat(attachment["path"].asText()).isEqualTo(file.fileName.toString())
+        assertThat(Files.readAllLines(file)).isEqualTo(events)
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file))
+        assertThat(attachment["sha256"].asText()).isEqualTo(java.util.HexFormat.of().formatHex(hash))
+        attempt.finishSuccess()
+    }
+
+    @Test fun `executor loss around transport publication never invents a receipt or permits replay`() {
+        val publication = listOf("state.json", "evidence-index.json", "result.json", "agent-manifest.json")
+        for (published in 0..publication.size) {
+            val run = uuid()
+            val id = uuid()
+            val attempt = register(run, id)
+            val step = attempt.startStep("flow.yaml", 3, "TapCommand", true)
+            val before = publication.associateWith { Files.readAllBytes(attempt.directory.resolve(it)) }
+            attempt.finishPassedStep(step, listOf("step=1 input=1 kind=INPUT_TAP receipt=confirmed"))
+            attempt.closeOwner()
+            // Reconstruct each possible on-disk cut after the log was written. A reader
+            // must use only the committed checkpoint, never an orphaned log or index.
+            publication.drop(published).forEach { Files.write(attempt.directory.resolve(it), before.getValue(it)) }
+            val store = HarmonyOsAgentAttemptStore(root)
+            val recovered = json(store.result(run, id))
+            assertThat(recovered["data"]["status"].asText()).isEqualTo("unknown")
+            assertThat(recovered["data"]["error"]["code"].asText()).isEqualTo("EXECUTOR_LOST")
+            assertThat(recovered["data"]["effects"].asText()).isEqualTo("possible")
+            assertThat(recovered["data"]["cleanup"]["state"].asText()).isEqualTo("unknown")
+            val evidence = json(store.evidence(run, id))
+            assertThat(evidence["revision"].asLong()).isEqualTo(recovered["revision"].asLong())
+            val records = evidence["data"]["entries"]
+            assertThat(records.size()).isEqualTo(2)
+            val interruption = records.single { it["stepId"].isNull }
+            assertThat(interruption["error"]["code"].asText()).isEqualTo("EXECUTOR_LOST")
+            val entry = records.single { it["stepId"].asText() == step }
+            assertThat(entry["stepId"].asText()).isEqualTo(step)
+            assertThat(entry["status"].asText()).isEqualTo(if (published == 0) "unknown" else "passed")
+            assertThat(entry["evidence"].size()).isEqualTo(if (published == 0) 0 else 1)
+            assertThat(assertThrows<AgentProtocolException> { register(run, id) }.error.code)
+                .isEqualTo("ATTEMPT_ALREADY_EXISTS")
+        }
+    }
+
+    @Test fun `an occupied transport path preserves the original and records missing proof`() {
+        val attempt = register()
+        val step = attempt.startStep("flow.yaml", 0, "TapCommand", true)
+        val file = attempt.directory.resolve("transport-$step.log")
+        Files.writeString(file, "foreign evidence")
+        attempt.finishPassedStep(step, listOf("do not overwrite"))
+        val entry = json(attempt.evidence())["data"]["entries"][0]
+        assertThat(entry["evidence"].single()["state"].asText()).isEqualTo("capture_failed")
+        assertThat(entry["evidence"].single()["path"].isNull).isTrue()
+        assertThat(Files.readString(file)).isEqualTo("foreign evidence")
+        attempt.finishSuccess()
+    }
+
     @Test fun `native junit is hashed in the finalized artifact manifest`() {
         val attempt = register()
         val report = attempt.directory.resolve("junit.xml")

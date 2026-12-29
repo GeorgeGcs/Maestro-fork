@@ -245,6 +245,27 @@ internal class AgentAttempt internal constructor(
         persist()
     }
 
+    // The start checkpoint stays durable before dispatch. Publish the outcome and
+    // its immutable transport attachment together, in a single new revision.
+    @Synchronized internal fun finishPassedStep(stepId: String, transport: List<String>) {
+        if (transport.isEmpty()) return finishStep(stepId, "passed")
+        val entry = entries.first { it["stepId"] == stepId }
+        require(entry["status"] == "unknown" && entry["error"] == null && UUID.fromString(stepId).toString() == stepId)
+        val file = directory.resolve("transport-$stepId.log")
+        val attachment = try {
+            Files.write(file, transport, StandardOpenOption.CREATE_NEW)
+            val digest = sha256(Files.readAllBytes(file))
+            mapOf("kind" to "log", "state" to "available", "path" to relative(file), "sha256" to digest,
+                "capturedAt" to Instant.now().toString(), "phase" to "after", "error" to null)
+        } catch (error: java.io.IOException) {
+            // Never claim an existing or partially written file as evidence for this step.
+            mapOf("kind" to "log", "state" to "capture_failed", "path" to null, "sha256" to null,
+                "capturedAt" to null, "phase" to "after", "error" to HarmonyOsAgentProtocol.error(error).toMap())
+        }
+        entry["status"] = "passed"
+        appendEvidence(stepId, attachment)
+    }
+
     @Synchronized fun finishStep(stepId: String, status: String, error: AgentError? = null) {
         require(status in setOf("passed", "failed", "blocked", "cancelled", "unknown", "skipped"))
         val entry = entries.first { it["stepId"] == stepId }

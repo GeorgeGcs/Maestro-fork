@@ -219,9 +219,9 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
             startedAt: Long, finishedAt: Long, event: ExecutionEvent) {
             // Capture the existing identity before the legacy callback removes its active entry.
             val id = steps[context.executionSequence]
-            try { onCommandFinished(cmd, outcome, startedAt, finishedAt) }
+            try { finishCommand(cmd, outcome, event.transport) }
             finally {
-                recordTransport(id, event)
+                if (outcome != CommandOutcome.Completed) recordTransport(id, event)
                 observeTrace { retryTrace.stepFinished(checkNotNull(id), context, outcome.javaClass.simpleName,
                     (outcome as? CommandOutcome.Failed)?.error, event) }
             }
@@ -252,10 +252,13 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
             steps[sequenceNumber] = checkNotNull(active[cmd]?.lastOrNull()) { "Command was not durably registered before dispatch." }
         }
 
-        override fun onCommandFinished(cmd: MaestroCommand, outcome: CommandOutcome, startedAt: Long, finishedAt: Long) = observe {
+        override fun onCommandFinished(cmd: MaestroCommand, outcome: CommandOutcome, startedAt: Long, finishedAt: Long) =
+            finishCommand(cmd, outcome, emptyList())
+
+        private fun finishCommand(cmd: MaestroCommand, outcome: CommandOutcome, transport: List<String>) = observe {
             val id = active[cmd]?.removeLastOrNull() ?: return@observe
             when (outcome) {
-                CommandOutcome.Completed -> attempt.finishStep(id, "passed")
+                CommandOutcome.Completed -> attempt.finishPassedStep(id, transport)
                 CommandOutcome.Skipped, CommandOutcome.Warned -> attempt.finishStep(id, "skipped")
                 is CommandOutcome.Failed -> {
                     failure = outcome.error
