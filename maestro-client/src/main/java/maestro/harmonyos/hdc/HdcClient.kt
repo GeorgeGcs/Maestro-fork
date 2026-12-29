@@ -123,26 +123,30 @@ class HdcClient(
 
     internal data class LayoutForward(val port: Int?, val reason: String)
 
-    /** Uses a running UITest service; creating a transport never starts or replaces a device daemon. */
+    /**
+     * Use the existing UITest service. Bound discovery, a single forward creation and
+     * the confirming inventory separately. A slow read must not leave just a few
+     * milliseconds for a command that can create a rule before its reply arrives.
+     */
     internal fun openAutomaticUitestLayoutForward(
-        deviceId: String, timeout: Duration, leases: String? = System.getenv(EmulatorUitestLease.VARIABLE),
+        deviceId: String, phaseTimeout: Duration, leases: String? = System.getenv(EmulatorUitestLease.VARIABLE),
     ): LayoutForward {
         validateDeviceId(deviceId)
         val journal = recoveryJournal ?: return LayoutForward(null, "session_ownership_unavailable")
         check(journal.deviceId == deviceId) { "UITest forward does not match the session target." }
-        val deadline = System.nanoTime() + timeout.toNanos()
-        fun remaining(): Duration {
-            val nanos = deadline - System.nanoTime()
-            if (nanos <= 0) throw HdcTimeoutException(timeout)
+        val discoveryDeadline = System.nanoTime() + phaseTimeout.toNanos()
+        fun discoveryRemaining(): Duration {
+            val nanos = discoveryDeadline - System.nanoTime()
+            if (nanos <= 0) throw HdcTimeoutException(phaseTimeout)
             return Duration.ofNanos(nanos)
         }
         val lease = EmulatorUitestLease.find(deviceId, leases)
         val endpoint = if (lease != null) EmulatorUitestLease.ENDPOINT else UITEST_ENDPOINT
         if (lease != null) {
-            val proof = execute(listOf("-t", deviceId, "shell", lease.observation), remaining(),
+            val proof = execute(listOf("-t", deviceId, "shell", lease.observation), discoveryRemaining(),
                 category = HdcCommandCategory.SERVICE_QUERY)
             if (proof.stderr.isNotBlank() || !lease.matches(proof.stdout)) return LayoutForward(null, "emulator_lease_unverified")
-        } else when (probeUitestLayoutListener(deviceId, remaining())) {
+        } else when (probeUitestLayoutListener(deviceId, discoveryRemaining())) {
             false -> return LayoutForward(null, "listener_missing")
             null -> return LayoutForward(null, "listener_unknown")
             true -> Unit
@@ -152,15 +156,17 @@ class HdcClient(
         } catch (error: java.io.IOException) {
             throw HdcException("No loopback port could be allocated for UITest.", error)
         }
-        if (portRows(listForwards(remaining()), port).isNotEmpty()) return LayoutForward(null, "host_port_in_use")
+        if (portRows(listForwards(discoveryRemaining()), port).isNotEmpty()) return LayoutForward(null, "host_port_in_use")
+        discoveryRemaining() // An expired probe must never give permission to create a rule.
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("UITest forward preparation was interrupted.")
         journal.registerLayoutForward(port, emulator = lease != null)
-        val created = execute(listOf("-t", deviceId, "fport", "tcp:$port", endpoint), remaining(), trackHost = true,
+        val created = execute(listOf("-t", deviceId, "fport", "tcp:$port", endpoint), phaseTimeout, trackHost = true,
             category = HdcCommandCategory.LAYOUT_FORWARD_CREATE)
         if (created.stderr.isNotBlank() || created.stdout.trim().removeSuffix(".") != "Forwardport result:OK") {
             throw HdcException("HDC did not confirm creation of the UITest forward.")
         }
         journal.confirmLayoutForward(port)
-        if (!matchesForward(listForwards(remaining()), deviceId, port, endpoint)) return LayoutForward(null, "forward_unverified")
+        if (!matchesForward(listForwards(phaseTimeout), deviceId, port, endpoint)) return LayoutForward(null, "forward_unverified")
         return LayoutForward(port, if (lease != null) "automatic_emulator_forward" else "automatic_forward")
     }
 

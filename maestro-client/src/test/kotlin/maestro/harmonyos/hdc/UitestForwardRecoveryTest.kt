@@ -41,6 +41,64 @@ class UitestForwardRecoveryTest {
         assertThat(Files.readString(path)).doesNotContain("layoutForward")
     }
 
+    @Test fun `discovery does not consume creation and verification budgets`() {
+        val fixture = ForwardFixture()
+        newJournal().use { journal ->
+            val active = fixture.client.withRecoveryJournal(journal)
+                .openAutomaticUitestLayoutForward(device, timeout)
+            assertThat(active.port).isEqualTo(fixture.port)
+            assertThat(fixture.creates).isEqualTo(1)
+            assertThat(fixture.creationBudget).isEqualTo(timeout)
+            assertThat(fixture.listBudgets).hasSize(2)
+            assertThat(fixture.listBudgets.first()).isAtMost(timeout)
+            assertThat(fixture.listBudgets.last()).isEqualTo(timeout)
+            journal.seal()
+            assertThat(journal.recover(fixture.client).state).isEqualTo("complete")
+        }
+        assertThat(fixture.removes).isEqualTo(1)
+    }
+
+    @Test fun `expired discovery never dispatches a forward`() {
+        val fixture = ForwardFixture()
+        newJournal().use { journal ->
+            assertThrows<HdcTimeoutException> {
+                fixture.client.withRecoveryJournal(journal).openAutomaticUitestLayoutForward(device, Duration.ZERO)
+            }
+            assertThat(fixture.creates).isEqualTo(0)
+            assertThat(Files.readString(path)).doesNotContain("layoutForward")
+        }
+    }
+
+    @Test fun `a lost reply after installing a rule is never replayed or removed automatically`() {
+        val fixture = ForwardFixture().apply { loseCreationReply = true }
+        newJournal().use { journal ->
+            assertThrows<HdcTimeoutException> {
+                fixture.client.withRecoveryJournal(journal).openAutomaticUitestLayoutForward(device, timeout)
+            }
+            assertThat(fixture.creates).isEqualTo(1)
+            assertThat(fixture.intentAtCreation).contains("\"confirmed\":false")
+        }
+        HarmonyOSRecoveryJournal.open(path).use { journal ->
+            assertThat(journal.recover(fixture.client).state).isEqualTo("unknown")
+            assertThat(fixture.removes).isEqualTo(0)
+            fixture.row = null
+            assertThat(journal.recover(fixture.client).state).isEqualTo("complete")
+        }
+    }
+
+    @Test fun `a lost verification reply cleans the confirmed forward once`() {
+        val fixture = ForwardFixture().apply { loseVerificationReply = true }
+        newJournal().use { journal ->
+            assertThrows<HdcTimeoutException> {
+                fixture.client.withRecoveryJournal(journal).openAutomaticUitestLayoutForward(device, timeout)
+            }
+            assertThat(fixture.creates).isEqualTo(1)
+            journal.seal()
+            assertThat(journal.recover(fixture.client).state).isEqualTo("complete")
+            assertThat(fixture.removes).isEqualTo(1)
+        }
+    }
+
     @Test fun `manual or replacement rule owned by another device is preserved`() {
         val fixture = ForwardFixture()
         newJournal().use { journal ->
@@ -150,13 +208,21 @@ class UitestForwardRecoveryTest {
         var row: String? = null
         var intentAtCreation = ""
         var malformedList = false
-        val client = HdcClient("fixture", HdcCommandRunner { command, _ ->
+        var creationBudget: Duration? = null
+        val listBudgets = mutableListOf<Duration>()
+        var loseCreationReply = false
+        var loseVerificationReply = false
+        val client = HdcClient("fixture", HdcCommandRunner { command, budget ->
             val output = when {
                 command.last().startsWith("uname -m && cat /proc/321/stat") -> proof
                 command.drop(1) == listOf("-t", device, "shell", "cat /proc/net/unix") ->
                     "Num RefCount Protocol Flags Type St Inode Path" +
                         if (listening) "\n0: 00000002 0 10000 1 1 1234 @uitest_socket" else ""
-                command.drop(1) == listOf("fport", "ls") -> if (malformedList) "unrecognized" else row ?: "[Empty]"
+                command.drop(1) == listOf("fport", "ls") -> {
+                    listBudgets += budget
+                    if (loseVerificationReply && listBudgets.size == 2) throw HdcTimeoutException(budget)
+                    if (malformedList) "unrecognized" else row ?: "[Empty]"
+                }
                 command.take(5) == listOf("fixture", "-t", device, "fport", "rm") -> {
                     check(command.drop(5) == listOf("tcp:$port", remote))
                     removes++
@@ -166,9 +232,11 @@ class UitestForwardRecoveryTest {
                 command.take(4) == listOf("fixture", "-t", device, "fport") -> {
                     check(command.last() == remote)
                     intentAtCreation = Files.readString(path)
+                    creationBudget = budget
                     creates++
                     port = command[4].removePrefix("tcp:").toInt()
                     row = "$device tcp:$port $remote [Forward]"
+                    if (loseCreationReply) throw HdcTimeoutException(budget)
                     if (confirmCreation) "Forwardport result:OK" else "unconfirmed"
                 }
                 else -> error("Unexpected HDC arguments: $command")
