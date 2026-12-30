@@ -42,6 +42,8 @@ internal class HarmonyOsInteractiveRun(root: Path, attemptId: String) {
         return stopRequested
     }
 
+    fun requestStop() { stopRequested = true }
+
     fun wantsPreview(): Boolean {
         val now = System.nanoTime()
         return (lastPreview == 0L || now - lastPreview >= TimeUnit.SECONDS.toNanos(2)) &&

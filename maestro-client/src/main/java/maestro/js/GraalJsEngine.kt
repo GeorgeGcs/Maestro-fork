@@ -76,6 +76,21 @@ class GraalJsEngine(
         this.envBinding[key] = value
     }
 
+    override fun inspectVariable(name: String): String? {
+        if (!name.startsWith("output.")) return envBinding[name]?.takeUnless { name in permanentBindingKeys }
+        return when (val v = outputBinding[name.removePrefix("output.")]) {
+            is String, is Boolean, is Number -> v.toString()
+            is Value -> when {
+                v.isString -> v.asString()
+                v.isBoolean -> v.asBoolean().toString()
+                v.isNumber && v.fitsInLong() -> v.asLong().toString()
+                v.isNumber && v.fitsInDouble() -> v.asDouble().toString()
+                else -> null
+            }
+            else -> null
+        }
+    }
+
     override fun setCopiedText(text: String?) {
         this.maestroBinding["copiedText"] = text
     }

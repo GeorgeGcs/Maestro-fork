@@ -106,6 +106,7 @@ object MaestroCommandRunner {
             maestro = maestro,
             artifactsDir = artifactsDir,
             listeners = listOfNotNull(agentObserver),
+            beforeCommand = agentObserver?.debugHook,
             // --analyze feeds the AI from the bundle: capture a per-step screenshot
             // for every command so the analysis has the full visual trail.
             captureFullArtifacts = analyze,

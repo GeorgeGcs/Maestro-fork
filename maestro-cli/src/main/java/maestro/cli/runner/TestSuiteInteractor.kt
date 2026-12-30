@@ -197,6 +197,7 @@ class TestSuiteInteractor(
                     captureFullArtifacts = captureFullArtifacts,
                     captureStepEvidence = agentReport?.interactive != null,
                     listeners = listOfNotNull(CliConsoleListener(shardPrefix), agentObserver),
+                    beforeCommand = agentObserver?.debugHook,
                     onCommandStart = { index, command -> agentObserver?.starting(command, index) },
                     onCommandFailed = { _, _, _ -> Orchestra.ErrorResolution.FAIL },
                     onCommandGeneratedOutput = { command, defects, screenshot ->

@@ -16,6 +16,22 @@ class GraalJsEngineTest : JsEngineTest() {
     }
 
     @Test
+    fun `debug inspection follows env scopes and never evaluates objects`() {
+        engine.putEnv("AREA", "outer")
+        engine.enterEnvScope()
+        engine.putEnv("AREA", "inner")
+        engine.evaluateScript("output.count = 9; output.title = 'Detail'; output.card = { get value() { throw Error() } }")
+        assertThat(engine.inspectVariable("AREA")).isEqualTo("inner")
+        assertThat(engine.inspectVariable("output.count")).isEqualTo("9")
+        assertThat(engine.inspectVariable("output.title")).isEqualTo("Detail")
+        assertThat(engine.inspectVariable("output.card")).isNull()
+        assertThat(engine.inspectVariable("output.card.value")).isNull()
+        assertThat(engine.inspectVariable("output.count++")).isNull()
+        engine.leaveEnvScope()
+        assertThat(engine.inspectVariable("AREA")).isEqualTo("outer")
+    }
+
+    @Test
     fun `Allow redefinitions of variables`() {
         engine.evaluateScript("const foo = null")
         engine.evaluateScript("const foo = null")

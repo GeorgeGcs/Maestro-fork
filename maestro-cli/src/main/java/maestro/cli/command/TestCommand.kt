@@ -55,6 +55,7 @@ import maestro.cli.harmonyos.AgentError
 import maestro.cli.harmonyos.AgentProtocolException
 import maestro.cli.harmonyos.HarmonyOsFlowCheck
 import maestro.cli.harmonyos.HarmonyOsInteractiveRun
+import maestro.cli.harmonyos.HarmonyOsFlowDebug
 import maestro.cli.harmonyos.GitInputError
 import maestro.cli.harmonyos.HarmonyOsShardPlanner
 import maestro.cli.harmonyos.HarmonyOsShardRunner
@@ -201,6 +202,9 @@ class TestCommand : Callable<Int> {
     @Option(names = ["--harmonyos-attempt-no"])
     private var harmonyOsAttemptNo: Int = 1
 
+    @Option(names = ["--harmonyos-debug-port"], hidden = true)
+    private var harmonyOsDebugPort: Int? = null
+
     private var harmonyOsAgentReport: HarmonyOsCliAgentReport? = null
 
     @Option(
@@ -295,6 +299,11 @@ class TestCommand : Callable<Int> {
     }
   
     override fun call(): Int {
+        if (harmonyOsDebugPort != null && (!isHarmonyOs() || harmonyOsAgentOutput == null ||
+                System.getenv("MAESTRO_HARMONYOS_INTERACTIVE") != "1" || continuous || analyze ||
+                flowFiles.size != 1 || !flowFiles.first().isFile)) {
+            throw CliError("HarmonyOS debugging requires an interactive agent run of one saved Flow.")
+        }
         if (hapPreparation != null) {
             if (!isHarmonyOs() || (deviceId ?: parent?.deviceId).isNullOrBlank() || continuous || analyze) {
                 throw CliError("Preparing a HAP requires --platform harmonyos, explicit --device targets and a finite test.")
@@ -372,6 +381,7 @@ class TestCommand : Callable<Int> {
         if (output == null) output = report.directory.resolve(if (format == ReportFormat.JUNIT) "junit.xml" else "report${format.fileExtension}").toFile()
         return try {
             selectionFailure?.let { throw it }
+            harmonyOsDebugPort?.let { report.debugger = HarmonyOsFlowDebug.connect(it) }
             deviceId = selectedDevice
             if (continuous) throw CliError("Agent results require a finite test invocation; --continuous is not supported.")
             executeTests(checkedPlan).also { result ->
@@ -383,6 +393,8 @@ class TestCommand : Callable<Int> {
                 if (reportError !== error) error.addSuppressed(reportError)
             }
             throw error
+        } finally {
+            report.debugger?.close()
         }
     }
 

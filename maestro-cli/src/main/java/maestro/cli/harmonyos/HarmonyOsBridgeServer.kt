@@ -93,7 +93,7 @@ internal class HarmonyOsBridgeServer(
                         "devices" -> devices(request)
                         "deviceStates" -> {
                             request.params.onlyFields()
-                            success(request, mapOf("devices" to backend.deviceStates()))
+                            success(request, mapOf("devices" to backend.deviceStates(), "flowDebugVersion" to 1))
                         }
                         "touchAcquire" -> touch(request)
                         "touchArm", "touchRelease" -> throw RecorderError("NOT_CONNECTED", "Acquire a touch reservation first.")

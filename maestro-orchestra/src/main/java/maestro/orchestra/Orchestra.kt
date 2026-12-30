@@ -178,6 +178,7 @@ class Orchestra(
     private val apiKey: String? = null,
     private val AIPredictionEngine: AIPredictionEngine? = apiKey?.let { CloudAIPredictionEngine(it) },
     private val flowController: FlowController = DefaultFlowController(),
+    private val beforeCommand: ((List<MaestroCommand>, (String) -> String?) -> Unit)? = null,
     internal val jsEngineFactory: (MaestroConfig?) -> JsEngine = { config ->
         // Defense-in-depth: WorkspaceValidator is the primary gate for `jsEngine: rhino`,
         // but throw here too in case Orchestra is invoked outside the validation pipeline.
@@ -1273,6 +1274,8 @@ class Orchestra(
     private suspend inline fun <T> observeCommand(
         index: Int, command: MaestroCommand, phase: String, scopeOwner: Int?, block: (Int) -> T,
     ): T {
+        // Stop before evaluating JS and before starting this step's timer or transport.
+        beforeCommand?.invoke(executingCommands.map { it.command } + command, jsEngine::inspectVariable)
         // This strict registration stays before device dispatch and listener isolation.
         onCommandStart(index, command)
         val sequence = commandSequenceCounter++

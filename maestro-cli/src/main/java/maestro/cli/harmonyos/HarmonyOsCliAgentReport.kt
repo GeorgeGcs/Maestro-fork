@@ -40,6 +40,7 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
     private var activeSession: UUID? = null
     private var closedSession: UUID? = null
     internal var interactive: HarmonyOsInteractiveRun? = null
+    internal var debugger: HarmonyOsFlowDebug? = null
 
     internal fun checkStop() {
         if (interactive?.shouldStop() == true) attempt.requestCancel()
@@ -156,6 +157,13 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
         private val sourceIndices = collectCommands(commands).mapNotNull { it.sourceInfo }.groupBy { it.path }.values
             .flatMap { infos -> infos.distinctBy { it.startOffset }.sortedBy { it.startOffset }.mapIndexed { index, info -> sourceKey(info) to index } }.toMap()
         private val archivedSources = mutableMapOf<String, ArchivedSource>()
+        internal val debugHook: ((List<MaestroCommand>, (String) -> String?) -> Unit)? = debugger?.let { channel ->
+            { stack, inspect ->
+                checkStop()
+                if (!channel.before(stack, inspect) { interactive?.shouldStop() == true }) interactive?.requestStop()
+                checkStop()
+            }
+        }
 
         init {
             observedFlows++
@@ -171,6 +179,14 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
                     Files.createDirectories(target.parent)
                     if (!Files.exists(target)) Files.writeString(target, info.source)
                     archivedSources[path] = ArchivedSource(registered, relative)
+                }
+            }
+            debugger?.let { channel ->
+                val locations = collectCommands(commands).filter { it.asCommand() !is ApplyConfigurationCommand }
+                    .mapNotNull { it.sourceInfo }.groupBy { it.path }
+                for ((path, source) in archivedSources) {
+                    channel.source(source.registered.identity, source.registered.sha256,
+                        locations[path].orEmpty().map { it.startLine }.distinct().sorted())
                 }
             }
         }
