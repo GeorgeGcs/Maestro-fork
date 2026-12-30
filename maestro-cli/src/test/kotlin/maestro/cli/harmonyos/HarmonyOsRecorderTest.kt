@@ -112,6 +112,23 @@ class HarmonyOsRecorderTest {
     }
 
     @Test
+    fun `only editor nodes in the chosen app qualify for suggestions including through unbounded parents`() =
+        fixture { recorder, device, _ ->
+            val leaf = TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "text" to "Details"))
+            fun branch(bundle: String) = TreeNode(mutableMapOf("bundleName" to bundle), listOf(leaf.copy()))
+            device.queryTree = {
+                TreeNode(mutableMapOf("bounds" to "[0,0][80,120]"), listOf(
+                    leaf, branch("org.example.recorder"), branch("org.other.app"),
+                    TreeNode(mutableMapOf("bundleName" to "org.example.recorder"), listOf(branch("org.other.app"))),
+                ))
+            }
+            val nodes = json(recorder.previewSnapshot())["nodes"]
+            assertThat(nodes.map { it["inApp"].asBoolean() }).containsExactly(false, false, true, false, false).inOrder()
+            assertThat(nodes.toString()).doesNotContain("org.other.app")
+            assertThat(json(recorder.snapshot())["nodes"].any { it.has("inApp") }).isFalse()
+        }
+
+    @Test
     fun `editor snapshots include other text matches without extending agent snapshots`() = fixture { recorder, device, _ ->
         device.queryTree = {
             TreeNode(mutableMapOf("bounds" to "[0,0][80,120]"), listOf(

@@ -208,8 +208,9 @@ internal class HarmonyOsRecorder(
         budget.stage = "encode"
         val nodes = linkedMapOf<String, TreeNode>()
         val output = mutableListOf<Map<String, Any?>>()
-        fun visit(node: TreeNode, id: String, parentId: String?) {
+        fun visit(node: TreeNode, id: String, parentId: String?, parentBundle: String?) {
             if (id in scoped.excludedIds) return
+            val bundle = node.attributes["bundleName"]?.takeIf(String::isNotBlank) ?: parentBundle
             val element = node.toUiElementOrNull()
             var parent = parentId
             if (element != null && element.bounds.width > 0 && element.bounds.height > 0) {
@@ -223,15 +224,17 @@ internal class HarmonyOsRecorder(
                     "enabled" to node.enabled, "clickable" to node.clickable,
                 ).apply {
                     if (preview) {
+                        // Suggestions may only use the selected app. Do not expose other bundle names.
+                        put("inApp", bundle == config.appId)
                         node.attributes["accessibilityText"]?.let { put("accessibilityText", it) }
                         node.attributes["error"]?.let { put("error", it) }
                     }
                 }
                 parent = id
             }
-            node.children.forEachIndexed { index, child -> visit(child, "$id.$index", parent) }
+            node.children.forEachIndexed { index, child -> visit(child, "$id.$index", parent, bundle) }
         }
-        visit(before, "0", null)
+        visit(before, "0", null, null)
         val id = UUID.randomUUID().toString()
         val screenshot = Base64.getEncoder().encodeToString(screen.png)
         budget.remaining()
