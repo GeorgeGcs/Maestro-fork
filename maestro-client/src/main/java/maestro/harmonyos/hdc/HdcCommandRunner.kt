@@ -123,8 +123,8 @@ class ProcessHdcCommandRunner(
     /**
      * On Windows an inherited pipe handle can keep both readers waiting for EOF
      * long after the HDC client exits. Pump the native pipes while the client is
-     * alive, then drain the bytes it wrote before exit. No task reads past that
-     * boundary. The journal and the driver still verify their own exact receipts.
+     * alive and until its observed children finish. Don't wait for unrelated
+     * pipe holders. The journal and driver still verify their own exact receipts.
      */
     private fun readTrackedInput(
         process: Process, tree: OwnedProcessTree, observer: (HarmonyOSRecoveryJournal.HostProcess) -> Unit,
@@ -161,10 +161,21 @@ class ProcessHdcCommandRunner(
             if (process.waitFor(minOf(remainingNanos(deadline, timeout), poll), TimeUnit.NANOSECONDS)) break
         }
         val exit = process.exitValue()
-        diagnostics.end(Phase.WAIT_EXIT, exit = exit)
-        if (tree.identities().size > 1 && tree.hasUnconfirmedProcesses()) {
-            throw HdcException("HDC exited while an observed input process was still unconfirmed")
+        // Windows can signal the client before its short-lived helpers have exited.
+        // Keep checking ownership and draining both streams within the original budget.
+        if (tree.identities().size > 1) {
+            val grace = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            while (tree.hasUnconfirmedProcesses()) {
+                val remaining = minOf(remainingNanos(deadline, timeout), grace - System.nanoTime())
+                if (remaining <= 0) throw HdcException("HDC exited while an observed input process was still unconfirmed")
+                tree.refresh()
+                tree.identities().forEach(observer)
+                val stdout = pump(process.inputStream, out, "stdout", Phase.STDOUT_READ)
+                val stderr = pump(process.errorStream, err, "stderr", Phase.STDERR_READ)
+                if (!stdout && !stderr) TimeUnit.NANOSECONDS.sleep(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(10)))
+            }
         }
+        diagnostics.end(Phase.WAIT_EXIT, exit = exit)
         fun drain(stream: InputStream, sink: ByteArrayOutputStream, name: String, read: Phase, phase: Phase): String {
             diagnostics.begin(phase)
             while (pump(stream, sink, name, read)) {

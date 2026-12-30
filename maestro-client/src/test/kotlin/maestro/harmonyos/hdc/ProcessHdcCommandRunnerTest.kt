@@ -43,6 +43,26 @@ class ProcessHdcCommandRunnerTest {
     }
 
     @Test
+    @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    fun `input waits for a short lived helper and captures its trailing bytes`() {
+        TempFileHandler().use { temporary ->
+            val parent = temporary.createTempFile("hdc-input-parent", ".pid")
+            val child = temporary.createTempFile("hdc-input-child", ".pid")
+            try {
+                val result = tracked("spawn-trailer", parent.path, child.path)
+                assertThat(result.exitCode).isEqualTo(0)
+                assertThat(result.stdout.trim()).isEqualTo("trailing output")
+                assertThat(result.stderr.trim()).isEqualTo("trailing error")
+                assertStopped(parent)
+                assertStopped(child)
+            } finally {
+                stopFromPidFile(parent)
+                stopFromPidFile(child)
+            }
+        }
+    }
+
+    @Test
     fun `a child holding inherited handles blocks input confirmation even after the parent exits`() {
         TempFileHandler().use { temporary ->
             val parent = temporary.createTempFile("hdc-input-parent", ".pid")
@@ -243,11 +263,18 @@ object HdcProcessTestChild {
                 ProcessBuilder(command("sleep", arguments[2])).inheritIO().start()
                 Thread.sleep(30000)
             }
-            "spawn-and-exit" -> {
+            "trailer" -> {
+                File(arguments[1]).writeText(ProcessHandle.current().pid().toString())
+                Thread.sleep(750)
+                println("trailing output")
+                System.err.println("trailing error")
+            }
+            "spawn-and-exit", "spawn-trailer" -> {
                 // The descendant retains the parent's pipe handles after the root exits.
                 // This exercises output-drain timeout independently from waitFor timeout.
                 File(arguments[1]).writeText(ProcessHandle.current().pid().toString())
-                ProcessBuilder(command("sleep", arguments[2])).inheritIO().start()
+                val mode = if (arguments[0] == "spawn-trailer") "trailer" else "sleep"
+                ProcessBuilder(command(mode, arguments[2])).inheritIO().start()
                 val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
                 while (File(arguments[2]).readText().trim().toLongOrNull() == null && System.nanoTime() < deadline) Thread.sleep(10)
                 check(File(arguments[2]).readText().trim().toLongOrNull() != null)
