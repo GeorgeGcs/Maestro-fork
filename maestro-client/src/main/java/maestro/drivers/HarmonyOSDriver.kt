@@ -415,6 +415,13 @@ class HarmonyOSDriver(
         (device as? HdcHarmonyOSDevice)?.logLayoutBackend()
     }
 
+    // The settling loop reads the full tree. Apply the same screen filter as a normal lookup
+    // before handing its final frame back to the caller. Never install it as a pre-input sample.
+    internal fun visibleHierarchy(settled: ViewHierarchy): ViewHierarchy? {
+        val info = lastDeviceInfo ?: return null
+        return ViewHierarchy(settled.root.filterOutOfBounds(info.widthGrid, info.heightGrid) ?: settled.root)
+    }
+
     internal fun hasRecentHierarchy(initialHierarchy: ViewHierarchy): Boolean =
         recentHierarchyMatching(initialHierarchy) != null
 

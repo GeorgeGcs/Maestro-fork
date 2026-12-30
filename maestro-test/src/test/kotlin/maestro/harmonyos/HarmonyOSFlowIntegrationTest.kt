@@ -76,6 +76,101 @@ class HarmonyOSFlowIntegrationTest {
     }
 
     @Test
+    fun `a positive assertion seeds a fresh tap check and both post tap assertions share its settled frame`() {
+        withFlow("adjacent-target.yaml", deviceBackend = { identified(it) }) { flow ->
+            val before = flow.device.layoutCount
+            assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
+            // Assertion, real selector recheck, and two fresh post-input observations.
+            assertThat(flow.device.layoutCount - before).isEqualTo(4)
+            assertThat(flow.device.tapPoints).containsExactly(Point(200, 160))
+            assertThat(flow.device.state).isEqualTo(SimulatedHarmonyOSDevice.State.FORM)
+        }
+    }
+
+    @Test
+    fun `new target identity falls back to confirmation before dispatch`() {
+        withFlow("adjacent-target.yaml", deviceBackend = { identified(it, changeTarget = true) }) { flow ->
+            val before = flow.device.layoutCount
+            assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
+            // The first ID was recycled. A third layout confirms the new accessibility node.
+            assertThat(flow.device.layoutCount - before).isEqualTo(5)
+            assertThat(flow.device.tapPoints).containsExactly(Point(200, 160))
+        }
+    }
+
+    @Test
+    fun `a missing selector in the settled layout polls instead of passing stale content`() {
+        withFlow("adjacent-target.yaml", deviceBackend = { identified(it, lateInput = true) }) { flow ->
+            val before = flow.device.layoutCount
+            assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
+            assertThat(flow.device.layoutCount - before).isEqualTo(5)
+            assertThat(flow.device.tapCount).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `a negative check without a match uses its real poll only`() {
+        var slowLookup = false
+        var reads = 0
+        withFlow("scoped-assertions.yaml", deviceBackend = { backing ->
+            object : HarmonyOSDevice by backing {
+                override fun hierarchy(timeout: Duration): maestro.TreeNode {
+                    if (slowLookup && ++reads > 1) Thread.sleep(510) // one read spans the absence probe window
+                    return backing.hierarchy(timeout)
+                }
+            }
+        }) { flow ->
+            val negative = Files.writeString(flow.workspace.resolve("absent.yaml"),
+                "appId: $APP_ID\n---\n- assertVisible: 欢迎\n- assertNotVisible: absent\n")
+            val commands = YamlCommandReader.readCommands(negative, FileAccessScope.under(flow.workspace))
+            val before = flow.device.layoutCount
+            slowLookup = true
+            assertThat(runBlocking { flow.orchestra.runFlow(commands) }.success).isTrue()
+            assertThat(flow.device.layoutCount - before).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `intervening commands and debugging do not authorize cross-step tap reuse`() {
+        for (debug in listOf(false, true)) {
+            withFlow("adjacent-target.yaml", deviceBackend = { identified(it) }, debug = debug) { flow ->
+                val commands = if (debug) flow.commands else {
+                    val file = flow.workspace.resolve("adjacent-target.yaml")
+                    Files.writeString(file, Files.readString(file).replace("- tapOn:", "- evalScript: 1 + 1\n- tapOn:"))
+                    YamlCommandReader.readCommands(file, FileAccessScope.under(flow.workspace)).withEnv(mapOf("APP_ID" to APP_ID))
+                }
+                val before = flow.device.layoutCount
+                assertThat(runBlocking { flow.orchestra.runFlow(commands) }.success).isTrue()
+                // Debug always reads both assertions after tapping. An intervening script
+                // invalidates the earlier lookup, but leaves post-tap reuse available.
+                assertThat(flow.device.layoutCount - before).isEqualTo(if (debug) 7 else 5)
+                assertThat(flow.device.tapCount).isEqualTo(1)
+            }
+        }
+    }
+
+    private fun identified(backing: HarmonyOSDevice, changeTarget: Boolean = false, lateInput: Boolean = false) =
+        object : HarmonyOSDevice by backing {
+            private var homeReads = 0
+            private var formReads = 0
+            override fun hierarchy(timeout: Duration): maestro.TreeNode {
+                val tree = backing.hierarchy(timeout)
+                val home = tree.children.any { it.attributes["resource-id"] == "open-form" }
+                if (home) homeReads++ else formReads++
+                // The driver reads once on open. Expose one identity on the first assertion
+                // and another on the subsequent selector lookup when testing replacement.
+                val generation = if (changeTarget && homeReads > 2) "new" else "old"
+                val nodes = tree.children.mapIndexed { i, child ->
+                    child.copy(attributes = child.attributes.toMutableMap().apply {
+                        put("hostWindowId", "1")
+                        put("accessibilityId", "$generation-$i")
+                    })
+                }.filterNot { lateInput && formReads <= 2 && it.attributes["resource-id"] == "name-input" }
+                return tree.copy(children = nodes)
+            }
+        }
+
+    @Test
     fun `CSS queries once per lookup and an unavailable page cannot pass a negative assertion`() {
         var positiveReads = 0
         withFlow("css-assertions.yaml", deviceBackend = { backing ->
@@ -157,9 +252,10 @@ class HarmonyOSFlowIntegrationTest {
     @Test
     fun `a failed YAML assertion stops later device actions`() {
         withFlow("assertion-failure.yaml") { flow ->
-            assertThrows<MaestroException.AssertionFailure> {
+            val error = assertThrows<MaestroException.AssertionFailure> {
                 runBlocking { flow.orchestra.runFlow(flow.commands) }
             }
+            assertThat(error.hierarchyRoot.children).isNotEmpty()
             assertThat(flow.device.tapCount).isEqualTo(0)
             assertThat(flow.device.inputValues).isEmpty()
             assertThat(flow.device.remoteFiles).isEmpty()
@@ -209,6 +305,7 @@ class HarmonyOSFlowIntegrationTest {
         filename: String,
         device: SimulatedHarmonyOSDevice = SimulatedHarmonyOSDevice(),
         deviceBackend: (HarmonyOSDevice) -> HarmonyOSDevice = { it },
+        debug: Boolean = false,
         block: (FlowFixture) -> Unit,
     ) {
         TempFileHandler().use { temporary ->
@@ -242,6 +339,7 @@ class HarmonyOSFlowIntegrationTest {
                     lookupTimeoutMs = 0L,
                     optionalLookupTimeoutMs = 0L,
                     scope = scope,
+                    beforeCommand = if (debug) { _, _ -> } else null,
                 )
                 block(FlowFixture(device, commands, orchestra, workspace, artifacts))
             }
@@ -262,7 +360,7 @@ class HarmonyOSFlowIntegrationTest {
         val RESOURCES = listOf(
             "flow.yaml", "enter-name.yaml", "assertion-failure.yaml", "remote-failure.yaml", "unsupported.yaml",
             "scroll-flow.yaml", "enter-scroll-name.yaml", "scroll-not-found.yaml", "sequential-flows.yaml",
-            "scoped-assertions.yaml",
+            "scoped-assertions.yaml", "adjacent-target.yaml",
             "css-assertions.yaml",
         )
     }

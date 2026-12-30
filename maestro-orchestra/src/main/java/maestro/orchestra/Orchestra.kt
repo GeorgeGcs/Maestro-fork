@@ -21,6 +21,7 @@ package maestro.orchestra
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -197,8 +198,26 @@ class Orchestra(
 
     private var timeMsOfLastInteraction = System.currentTimeMillis()
     private var screenshotNanosAtLastInteraction = 0L
-    private data class AssertionSample(val hierarchy: ViewHierarchy, val readAt: Long)
-    private var assertionSample: AssertionSample? = null
+    private data class LookupSample(
+        val hierarchy: ViewHierarchy,
+        val context: ExecutionContext,
+        val readAt: Long = System.nanoTime(),
+    )
+
+    private var lookupSample: LookupSample? = null
+
+    private fun takeLookupSample(): LookupSample? {
+        val previous = lookupSample ?: return null
+        lookupSample = null
+        val current = executingCommands.last().context
+        return previous.takeIf {
+            beforeCommand == null &&
+                it.context.executionSequence + 1 == current.executionSequence &&
+                it.context.parentExecutionSequence == current.parentExecutionSequence &&
+                it.context.retryContext == current.retryContext && it.context.phase == current.phase &&
+                System.nanoTime() - it.readAt <= TimeUnit.MILLISECONDS.toNanos(250)
+        }
+    }
     private var harmonyDeviceFailure: HdcException? = null
 
     private fun rememberHarmonyDeviceFailure(error: Throwable) {
@@ -297,7 +316,7 @@ class Orchestra(
     private suspend fun runObservedFlow(commands: List<MaestroCommand>): FlowResult {
         val flowStartMs = System.currentTimeMillis()
         markInteraction()
-        assertionSample = null
+        lookupSample = null
         harmonyDeviceFailure = null
         artifactsGenerator.appUnderTest = null
         artifactsGenerator.appCrashReport = null
@@ -588,9 +607,8 @@ class Orchestra(
 
     private suspend fun executeCommand(maestroCommand: MaestroCommand, config: MaestroConfig?): Boolean {
         val command = maestroCommand.asCommand()
-        if (command !is AssertConditionCommand) assertionSample = null
-
         flowController.waitIfPaused()
+        val previous = takeLookupSample()
 
         return when (command) {
             is TapOnElementCommand -> {
@@ -598,6 +616,7 @@ class Orchestra(
                     command = command,
                     retryIfNoChange = command.retryIfNoChange ?: false,
                     waitUntilVisible = command.waitUntilVisible ?: false,
+                    previous = previous,
                     config = config
                 )
             }
@@ -614,7 +633,7 @@ class Orchestra(
             is SwipeCommand -> swipeCommand(command)
             is AssertCommand -> assertCommand(command)
             is AssertScreenshotCommand -> assertScreenshotCommand(command)
-            is AssertConditionCommand -> assertConditionCommand(command)
+            is AssertConditionCommand -> assertConditionCommand(command, previous)
             is AssertNoDefectsWithAICommand -> assertNoDefectsWithAICommand(command, maestroCommand)
             is AssertWithAICommand -> assertWithAICommand(command, maestroCommand)
             is ExtractTextWithAICommand -> extractTextWithAICommand(command, maestroCommand)
@@ -716,9 +735,7 @@ class Orchestra(
         return true
     }
 
-    private suspend fun assertConditionCommand(command: AssertConditionCommand): Boolean {
-        val previous = assertionSample
-        assertionSample = null
+    private suspend fun assertConditionCommand(command: AssertConditionCommand, previous: LookupSample? = null): Boolean {
         val condition = command.condition
         val timeout = (command.timeoutMs() ?: lookupTimeoutMs)
         val debugMessage = """
@@ -734,14 +751,16 @@ class Orchestra(
         val execution = executingCommands.lastOrNull()
         if (!evaluateCondition(command.condition, timeoutMs = timeout, commandOptional = command.optional,
                 onVisibleAssertion = if (shareHierarchy) { selector, lookupTimeout ->
-                    val reusable = selector.usesOnlyHierarchyFilters()
+                    val reusable = beforeCommand == null && selector.usesOnlyHierarchyFilters()
+                    val context = executingCommands.last().context
                     val cached = if (reusable) previous?.takeIf {
-                        System.nanoTime() - it.readAt <= TimeUnit.MILLISECONDS.toNanos(250) &&
-                            matchInHierarchy(selector, it.hierarchy) != null
+                        matchInHierarchy(selector, it.hierarchy) != null
                     } else null
-                    assertionSample = cached ?: findElement(
-                        selector, command.optional, lookupTimeout, retainFullHierarchy = reusable,
-                    ).takeIf { reusable }?.let { AssertionSample(it.hierarchy, System.nanoTime()) }
+                    // Retain the original clock across a chain of hits. A miss always polls the device.
+                    lookupSample = cached?.copy(context = context) ?: findElement(
+                        selector, command.optional, lookupTimeout, captureHierarchyOnFailure = false,
+                        retainFullHierarchy = reusable,
+                    ).takeIf { reusable }?.let { LookupSample(it.hierarchy, context) }
                 } else null,
                 onElementWait = if (execution != null && maestro.driver is HarmonyOSDriver) { observation ->
                     execution.elementWaits.add(observation)
@@ -1355,7 +1374,8 @@ class Orchestra(
             val started = System.nanoTime()
             val satisfied = try {
                 if (onVisibleAssertion != null) onVisibleAssertion(it, lookupTimeout)
-                else findElement(selector = it, timeoutMs = lookupTimeout, optional = commandOptional)
+                else findElement(selector = it, timeoutMs = lookupTimeout, optional = commandOptional,
+                    captureHierarchyOnFailure = maestro.driver !is HarmonyOSDriver)
                 true
             } catch (_: MaestroException.ElementNotFound) {
                 false
@@ -1374,6 +1394,8 @@ class Orchestra(
                         selector = it,
                         timeoutMs = 500L,
                         optional = commandOptional,
+                        // Absence is the expected result. The enclosing assertion captures a real failure.
+                        captureHierarchyOnFailure = maestro.driver !is HarmonyOSDriver,
                     )
                     // Element is still visible
                     null
@@ -1639,9 +1661,24 @@ class Orchestra(
         command: TapOnElementCommand,
         retryIfNoChange: Boolean,
         waitUntilVisible: Boolean,
+        previous: LookupSample?,
         config: MaestroConfig?,
     ): Boolean = maestro.withCssTapScope(command.selector.css) {
-        val result = findElement(command.selector, optional = command.optional)
+        val selector = command.selector
+        val ordinary = maestro.driver is HarmonyOSDriver && beforeCommand == null &&
+            !retryIfNoChange && !waitUntilVisible && command.longPress != true && command.repeat == null &&
+            command.waitToSettleTimeoutMs == null && command.relativePoint == null && selector.usesOnlyHierarchyFilters()
+        // Index, relative and scoped selectors still take the full path. Both observations must
+        // select one node; Maestro separately verifies identity, window order, bounds and hit testing.
+        val filter = if (ordinary && previous != null && (selector.idRegex != null || selector.textRegex != null) &&
+            selector.copy(idRegex = null, textRegex = null) == ElementSelector()) buildFilter(selector).filterFunc else null
+        val earlier = if (filter != null && previous != null && filter(previous.hierarchy.aggregate()).singleOrNull() != null) {
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - previous.readAt)
+            if (elapsed < 100) delay(100 - elapsed)
+            previous.hierarchy
+        } else null
+        val result = findElement(selector, optional = command.optional)
+        val prior = earlier?.takeIf { filter?.invoke(result.hierarchy.aggregate())?.singleOrNull() === result.element.treeNode }
 
         maestro.tap(
             element = result.element,
@@ -1654,6 +1691,10 @@ class Orchestra(
             waitToSettleTimeoutMs = command.waitToSettleTimeoutMs,
             cssSelector = command.selector.css,
             relativeTapPoint = command.relativePoint?.let { calculateElementRelativePoint(result.element, it) },
+            previousHierarchy = prior,
+            onHarmonySettled = if (ordinary) { stable ->
+                lookupSample = LookupSample(stable, executingCommands.last().context)
+            } else null,
         )
 
         true

@@ -1,0 +1,10 @@
+appId: ${APP_ID}
+---
+- assertVisible:
+    id: open-form
+- tapOn:
+    id: open-form
+    retryTapIfNoChange: false
+- assertVisible:
+    id: name-input
+- assertVisible: 提交

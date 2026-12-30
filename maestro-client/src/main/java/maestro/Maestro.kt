@@ -239,6 +239,8 @@ class Maestro(
         waitToSettleTimeoutMs: Int? = null,
         cssSelector: String? = null,
         relativeTapPoint: Point? = null,
+        previousHierarchy: ViewHierarchy? = null,
+        onHarmonySettled: ((ViewHierarchy) -> Unit)? = null,
     ) {
         LOGGER.info("Tapping on element: ${tapRepeat ?: ""} $element")
 
@@ -260,11 +262,18 @@ class Maestro(
             hasHarmonyTargetIdentity(element.treeNode) && harmonyHit(initialHierarchy, element) != null &&
             driver.hasRecentHierarchy(initialHierarchy)
         ) {
-            delay(ELEMENT_STABILITY_POLL_INTERVAL_MS)
-            val freshHierarchy = viewHierarchy()
-            settleFrom = freshHierarchy
-            unchangedHarmonyTarget(element.treeNode, initialHierarchy, freshHierarchy)
-                ?.let { freshHierarchy to it }
+            // The selector was just resolved on the device. An adjacent read can be the
+            // *earlier* of the two observations, never the one supplying tap coordinates.
+            val confirmed = previousHierarchy?.let { unchangedHarmonyTarget(element.treeNode, it, initialHierarchy) }
+            if (confirmed != null) {
+                initialHierarchy to confirmed
+            } else {
+                delay(ELEMENT_STABILITY_POLL_INTERVAL_MS)
+                val freshHierarchy = viewHierarchy()
+                settleFrom = freshHierarchy
+                unchangedHarmonyTarget(element.treeNode, initialHierarchy, freshHierarchy)
+                    ?.let { freshHierarchy to it }
+            }
         } else null
         val settledHierarchy = if (confirmedTarget == null) waitForAppToSettle(settleFrom, appId, waitToSettleTimeoutMs)
             else null
@@ -292,7 +301,7 @@ class Maestro(
         val center = (refreshedElement ?: element)
             .bounds
             .center()
-        performTap(
+        val settled = performTap(
             x = center.x,
             y = center.y,
             retryIfNoChange = retryIfNoChange,
@@ -302,6 +311,10 @@ class Maestro(
             waitToSettleTimeoutMs = waitToSettleTimeoutMs,
             checkedTap = checkedTap,
         )
+
+        if (driver is HarmonyOSDriver && onHarmonySettled != null && settled != null) {
+            driver.visibleHierarchy(settled)?.let(onHarmonySettled)
+        }
 
         if (waitUntilVisible) {
             val hierarchyAfterTap = viewHierarchy()
@@ -434,7 +447,7 @@ class Maestro(
         tapRepeat: TapRepeat? = null,
         waitToSettleTimeoutMs: Int? = null,
         checkedTap: ((Point, Boolean) -> Unit)? = null,
-    ) {
+    ): ViewHierarchy? {
         recentScroll = false // consume the scroll hint (MA-4135)
 
         val point = Point(x, y)
@@ -460,8 +473,7 @@ class Maestro(
         }
 
         if (driver is maestro.drivers.HarmonyOSDriver && !retryIfNoChange) {
-            hierarchyBasedTap(x, y, false, initialHierarchy, waitToSettleTimeoutMs, dispatch)
-            return
+            return hierarchyBasedTap(x, y, false, initialHierarchy, waitToSettleTimeoutMs, dispatch)
         }
 
         val capabilities = runInterruptible(Dispatchers.IO) { driver.capabilities() }
@@ -471,6 +483,7 @@ class Maestro(
         } else {
             screenshotBasedTap(x, y, retryIfNoChange, initialHierarchy, waitToSettleTimeoutMs, dispatch)
         }
+        return null
     }
 
     private suspend fun hierarchyBasedTap(
@@ -480,7 +493,7 @@ class Maestro(
         initialHierarchy: ViewHierarchy? = null,
         waitToSettleTimeoutMs: Int? = null,
         dispatch: suspend () -> Unit,
-    ) {
+    ): ViewHierarchy? {
         LOGGER.info("Tapping at ($x, $y) using hierarchy based logic for wait")
 
         val hierarchyBeforeTap = if (retryIfNoChange) initialHierarchy ?: viewHierarchy() else null
@@ -492,9 +505,10 @@ class Maestro(
 
             if (hierarchyAfterTap == null || hierarchyBeforeTap != hierarchyAfterTap) {
                 LOGGER.info("Something has changed in the UI judging by view hierarchy. Proceed.")
-                return
+                return hierarchyAfterTap
             }
         }
+        return null
     }
 
     private suspend fun screenshotBasedTap(
