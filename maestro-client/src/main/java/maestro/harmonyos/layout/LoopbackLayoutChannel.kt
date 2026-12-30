@@ -1,5 +1,8 @@
 package maestro.harmonyos.layout
 
+import com.fasterxml.jackson.core.JsonFactory
+import com.fasterxml.jackson.core.StreamReadFeature
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import maestro.TreeNode
@@ -18,7 +21,9 @@ import java.time.Duration
 
 /** UITest operations over a separately managed loopback forward. */
 internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
-    private val mapper = ObjectMapper()
+    private val mapper = ObjectMapper(
+        JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build(),
+    ).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
     private val layouts = UitestLayoutParser()
     private var connection: Socket? = null
     private var input: BufferedInputStream? = null
@@ -46,7 +51,7 @@ internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
     private fun request(timeout: Duration): TreeNode {
         val layout = exchange("Captures", mapOf("api" to "captureLayout", "args" to emptyMap<String, String>()), timeout)
         return try {
-            val tree = layouts.parse(if (layout.isTextual) layout.asText() else layout.toString())
+            val tree = if (layout.isTextual) layouts.parse(layout.asText()) else layouts.parseTree(layout)
             remainingMillis()
             tree
         } catch (error: SocketTimeoutException) {
@@ -125,9 +130,7 @@ internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
                 "request_id" to id,
             )))
             val source = checkNotNull(input)
-            val payload = receiveLayoutFrame {
-                source.read()
-            }
+            val payload = receiveLayoutFrame(source)
             val result = mapper.readTree(payload)
             if (result == null || !result.isObject) throw HdcException("Invalid UITest layout RPC response")
             val responseId = result.get("request_id")
@@ -167,31 +170,46 @@ internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
 private const val MAX_FRAME = 8 * 1024 * 1024
 
 /** The supported daemon can reply with a bare object or a big-endian length prefix. */
-internal fun receiveLayoutFrame(read: () -> Int): ByteArray {
-    fun next(): Int = read().also { if (it < 0) throw EOFException("Incomplete UITest layout frame") }
+internal fun receiveLayoutFrame(input: BufferedInputStream): ByteArray {
+    fun next(): Int = input.read().also { if (it < 0) throw EOFException("Incomplete UITest layout frame") }
     var first = next()
-    while (first in listOf(9, 10, 13, 32)) first = next()
+    while (first == 9 || first == 10 || first == 13 || first == 32) first = next()
     if (first != '{'.code) {
         val size = (first shl 24) or (next() shl 16) or (next() shl 8) or next()
         if (size !in 2..MAX_FRAME) throw IOException("Invalid UITest layout frame size")
-        return ByteArray(size) { next().toByte() }
+        val frame = ByteArray(size)
+        if (input.readNBytes(frame, 0, size) != size) throw EOFException("Incomplete UITest layout frame")
+        return frame
     }
-    val bytes = ByteArrayOutputStream()
+    val block = ByteArray(8192)
+    val bytes = ByteArrayOutputStream(block.size)
     bytes.write(first)
     var depth = 1
     var quoted = false
     var escaped = false
-    while (depth != 0) {
-        if (bytes.size() >= MAX_FRAME) throw IOException("UITest layout frame exceeds 8 MiB")
-        val char = next()
-        bytes.write(char)
-        if (escaped) escaped = false
-        else if (quoted && char == '\\'.code) escaped = true
-        else if (char == '"'.code) quoted = !quoted
-        else if (!quoted) when (char) {
-            '{'.code -> depth++
-            '}'.code -> depth--
+    while (true) {
+        // A single packet may contain the end of this object and the next reply.
+        // Scan locally instead of synchronizing twice on every byte of a large tree.
+        val room = minOf(block.size, MAX_FRAME - bytes.size())
+        if (room == 0) throw IOException("UITest layout frame exceeds 8 MiB")
+        input.mark(room)
+        val count = input.read(block, 0, room)
+        if (count <= 0) throw EOFException("Incomplete UITest layout frame")
+        for (i in 0 until count) {
+            val char = block[i].toInt()
+            if (escaped) escaped = false
+            else if (quoted && char == '\\'.code) escaped = true
+            else if (char == '"'.code) quoted = !quoted
+            else if (!quoted && char == '{'.code) depth++
+            else if (!quoted && char == '}'.code && --depth == 0) {
+                bytes.write(block, 0, i + 1)
+                if (i + 1 != count) {
+                    input.reset()
+                    input.skipNBytes(i + 1L)
+                }
+                return bytes.toByteArray()
+            }
         }
+        bytes.write(block, 0, count)
     }
-    return bytes.toByteArray()
 }

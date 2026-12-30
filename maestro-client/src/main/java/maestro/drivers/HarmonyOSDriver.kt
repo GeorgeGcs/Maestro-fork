@@ -411,6 +411,8 @@ class HarmonyOSDriver(
         }
     }
 
+    val lastLayout: Map<String, String>? get() = (device as? HdcHarmonyOSDevice)?.lastLayout
+
     fun logLayoutBackend() {
         (device as? HdcHarmonyOSDevice)?.logLayoutBackend()
     }

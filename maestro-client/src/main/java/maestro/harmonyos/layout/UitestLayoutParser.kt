@@ -20,6 +20,11 @@ class UitestLayoutParser {
         } catch (error: JsonProcessingException) {
             throw UitestLayoutException("Invalid UITest layout JSON", error)
         }
+        return parseTree(root)
+    }
+
+    /** For a bounded RPC envelope already decoded with strict duplicate-key checking. */
+    internal fun parseTree(root: JsonNode?): TreeNode {
         if (root == null || root.isNull || root.isMissingNode) {
             throw UitestLayoutException("UITest layout is empty")
         }

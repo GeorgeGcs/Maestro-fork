@@ -246,6 +246,7 @@ internal class HarmonyOsRecorder(
         ).apply {
             if (preview) {
                 put("selectorPreviewVersion", 1)
+                driver.lastLayout?.let { put("layout", it) }
                 webPreview.describe(before)?.let { put("webContext", it) }
             }
         }

@@ -35,6 +35,11 @@ class HdcClient(
     internal fun forResourceRecovery(journal: HarmonyOSRecoveryJournal): HdcClient =
         HdcClient(executablePath, runner, commandTimeout, journal, resourceRecovery = true, diagnosticSink = diagnosticSink)
 
+    // Custom transports may have a smaller output budget or only implement file recv.
+    internal fun canStreamLayout(): Boolean =
+        runner is ProcessHdcCommandRunner && runner.maxOutputBytes >= 2 * 1024 * 1024 &&
+            !resourceRecovery && System.getenv("MAESTRO_HARMONYOS_LAYOUT_INLINE")?.trim() != "false"
+
     internal fun recordingResources(): HarmonyOSRecoveryJournal? = recoveryJournal
 
     /** Check only on the error path, after the invocation has unwound. An active journal

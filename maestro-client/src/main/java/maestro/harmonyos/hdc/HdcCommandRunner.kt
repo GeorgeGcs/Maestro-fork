@@ -29,7 +29,7 @@ class HdcOutputLimitException(stream: String, limit: Int) :
 
 /** Runs one finite command. Each output stream has its own memory limit. */
 class ProcessHdcCommandRunner(
-    private val maxOutputBytes: Int = 4 * 1024 * 1024,
+    internal val maxOutputBytes: Int = 4 * 1024 * 1024,
     private val diagnosticSink: (String) -> Unit = { HdcCallDiagnostics.log(it) },
 ) : HdcCommandRunner {
 

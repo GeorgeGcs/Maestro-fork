@@ -60,6 +60,16 @@ class HdcHarmonyOSDevice(
     private var layoutChannel: LoopbackLayoutChannel? = null
     private var layoutReason = "not_connected"
 
+    /** Last successful read on this connection, not a prediction based on a listening socket. */
+    internal var lastLayout: Map<String, String>? = null
+        private set
+
+    private fun layoutRead(backend: String, reason: String, started: Long) {
+        val elapsed = (System.nanoTime() - started) / 1_000_000
+        lastLayout = mapOf("backend" to backend, "reason" to reason)
+        logger.info("MAESTRO_LAYOUT backend={} reason={} elapsedMs={}", backend, reason, elapsed)
+    }
+
     internal fun hasUnconfirmedWork(): Boolean = hdc.hasUnconfirmedWork()
 
     internal fun logLayoutBackend() {
@@ -78,6 +88,7 @@ class HdcHarmonyOSDevice(
     private var splitFocusQueries = false
 
     override fun disconnect() {
+        lastLayout = null
         splitFocusQueries = false
         rpcMissingAccessibility = false
         layoutChannel?.close()
@@ -429,6 +440,8 @@ class HdcHarmonyOSDevice(
 
     private fun nativeHierarchy(deadline: Long, timeout: Duration): TreeNode {
         val trace = StepTransport.active()
+        lastLayout = null
+        val started = System.nanoTime()
         val query = trace?.query()
         var route = if (rpcMissingAccessibility) "rpc_missing_accessibility" else "direct"
         layoutChannel?.takeUnless { rpcMissingAccessibility }?.let { channel ->
@@ -437,6 +450,7 @@ class HdcHarmonyOSDevice(
                 try {
                     val tree = channel.snapshot(rpcBudget)
                     if (!accessibilityLayout || tree.hasAccessibilityField()) {
+                        layoutRead("rpc", layoutReason, started)
                         trace?.record("layout=$query rpc=ok")
                         return tree
                     }
@@ -464,13 +478,18 @@ class HdcHarmonyOSDevice(
         if (requireLayoutRpc) throw HdcException("Required UITest layout RPC could not read the hierarchy: $layoutReason")
         val budget = remainingBudget(deadline, timeout)
         return try {
-            HierarchyReader(
+            val reader = HierarchyReader(
                 hdc, deviceId,
                 commandTimeout = budget,
                 cleanupTimeout = Duration.ofSeconds(2),
                 totalTimeout = budget,
                 accessibilityLayout = accessibilityLayout,
-            ).read().also { trace?.record("layout=$query hdc=ok route=$route") }
+            )
+            reader.read().also {
+                val reason = if (route == "direct" || route == "fallback") layoutReason else route
+                layoutRead(if (reader.inlineTransfer) "hdc-inline" else "hdc-file", reason, started)
+                trace?.record("layout=$query hdc=ok route=$route")
+            }
         } catch (error: Exception) {
             trace?.record("layout=$query hdc=failed route=$route")
             throw error

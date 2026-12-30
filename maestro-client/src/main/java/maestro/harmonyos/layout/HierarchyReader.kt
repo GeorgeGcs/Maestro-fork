@@ -2,6 +2,7 @@ package maestro.harmonyos.layout
 
 import maestro.TreeNode
 import maestro.harmonyos.hdc.HdcClient
+import maestro.harmonyos.hdc.HdcCommandCategory
 import maestro.harmonyos.hdc.HdcCommandException
 import maestro.harmonyos.hdc.HdcCommandResult
 import maestro.harmonyos.hdc.HdcException
@@ -38,8 +39,14 @@ class HierarchyReader(
         totalTimeout?.let { require(it > Duration.ZERO && it <= Duration.ofMinutes(5)) { "Total timeout must be positive and at most 5 minutes" } }
     }
 
+    internal var inlineTransfer = false
+        private set
+
+    fun read(): TreeNode = read(hdc.canStreamLayout())
+
     @Synchronized
-    fun read(): TreeNode {
+    internal fun read(inline: Boolean): TreeNode {
+        inlineTransfer = false
         if (Thread.currentThread().isInterrupted) {
             throw InterruptedException("Hierarchy read interrupted before creating temporary files")
         }
@@ -53,29 +60,45 @@ class HierarchyReader(
         var localDirectory: Path? = null
         var localFile: Path? = null
         val remotePath = hdc.allocateTemporaryFile("layout", "json")
+        val stream = if (inline) InlineLayout(remotePath) else null
         var dumpAttempted = false
         var failure: Throwable? = null
         try {
-            localDirectory = files.createTempDirectory("maestro-harmonyos-layout-").toPath()
-            // No pre-existing local file can satisfy a failed or incomplete transfer.
-            localFile = localDirectory.resolve("layout.json")
             checkInterrupted()
             dumpAttempted = true
             val result = try {
-                hdc.shell(deviceId, layoutDumpArgs(remotePath, accessibilityLayout), remainingBudget())
+                if (stream == null) hdc.shell(deviceId, layoutDumpArgs(remotePath, accessibilityLayout), remainingBudget())
+                else hdc.shellFinite(deviceId, stream.command(accessibilityLayout), remainingBudget(), true, HdcCommandCategory.DUMP_LAYOUT)
             } catch (error: HdcCommandException) {
-                if (!hdc.hasUnconfirmedWork()) checkExtension(error.result, error)
-                throw error
+                // A failed or interrupted transfer must never put encoded UI data in an error report.
+                val safe = if (stream == null) error else HdcCommandException(
+                    error.result.copy(stdout = stream.diagnostics(error.result.stdout)), error.confirmedRemoteExitCode,
+                )
+                if (!hdc.hasUnconfirmedWork()) checkExtension(safe.result, safe)
+                throw safe
             }
             // Some UITest versions print usage and still return zero for an unknown flag.
-            checkExtension(result)
-            if (DUMP_FAILURE.containsMatchIn(result.stdout) || DUMP_FAILURE.containsMatchIn(result.stderr)) {
+            val status = if (stream == null) result else result.copy(stdout = stream.diagnostics(result.stdout))
+            checkExtension(status)
+            if (DUMP_FAILURE.containsMatchIn(status.stdout) || DUMP_FAILURE.containsMatchIn(result.stderr)) {
                 throw HierarchyReadException("UITest failed to create the requested layout")
             }
             checkInterrupted()
-            hdc.receiveFile(deviceId, remotePath, localFile, remainingBudget())
-            checkInterrupted()
-            val root = parser.parse(readLayout(localFile))
+            val bytes = stream?.read(result.stdout, maxLayoutBytes)
+            val json = if (bytes != null) {
+                dumpAttempted = false // Both the device cleanup marker and the outer command receipt were checked.
+                hdc.forgetTemporaryFile(remotePath)
+                inlineTransfer = true
+                decode(bytes)
+            } else {
+                // The same dump is still on the device. Never replay an input or run dumpLayout twice.
+                localDirectory = files.createTempDirectory("maestro-harmonyos-layout-").toPath()
+                localFile = localDirectory.resolve("layout.json")
+                hdc.receiveFile(deviceId, remotePath, localFile, remainingBudget())
+                checkInterrupted()
+                readLayout(localFile)
+            }
+            val root = parser.parse(json)
             if (accessibilityLayout && !root.hasAccessibilityField()) {
                 throw HierarchyReadException("Extended UITest layout did not expose accessibilityText. Check the device's UITest version.")
             }
@@ -156,6 +179,10 @@ class HierarchyReader(
             throw HierarchyReadException("Layout file changed while it was being read")
         }
         if (bytes.size > maxLayoutBytes) throw HierarchyReadException("Layout file exceeds $maxLayoutBytes bytes")
+        return decode(bytes)
+    }
+
+    private fun decode(bytes: ByteArray): String {
         return try {
             StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)

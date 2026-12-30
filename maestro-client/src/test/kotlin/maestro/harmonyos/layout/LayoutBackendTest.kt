@@ -81,8 +81,8 @@ class LayoutBackendTest {
                 val peer = executor.submit {
                     server.accept().use { socket ->
                         socket.soTimeout = 5000
-                        val input = socket.getInputStream()
-                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                        val input = socket.getInputStream().buffered()
+                        check(String(receiveLayoutFrame(input)).contains("captureLayout"))
                         // Beyond the fallback policy's 2 s cap, within the original 4 s request.
                         Thread.sleep(2250)
                         socket.getOutputStream().write("""{"result":{"attributes":{"text":"Late"},"children":[]}}""".toByteArray())
@@ -113,8 +113,8 @@ class LayoutBackendTest {
                 val peer = executor.submit {
                     server.accept().use { socket ->
                         socket.soTimeout = 3000
-                        val input = socket.getInputStream()
-                        val request = receiveLayoutFrame { input.read() }
+                        val input = socket.getInputStream().buffered()
+                        val request = receiveLayoutFrame(input)
                         check(String(request).contains("captureLayout"))
                         socket.getOutputStream().write("""{"exception":"fixture failure"}""".toByteArray())
                         check(input.read() == -1) { "Failed RPC connection was left open" }
@@ -149,8 +149,8 @@ class LayoutBackendTest {
                 val peer = executor.submit {
                     server.accept().use { socket ->
                         socket.soTimeout = 4000
-                        val input = socket.getInputStream()
-                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                        val input = socket.getInputStream().buffered()
+                        check(String(receiveLayoutFrame(input)).contains("captureLayout"))
                         socket.getOutputStream().write("""{"result":{"attributes":{"text":"RPC"}}}""".toByteArray())
                         check(input.read() == -1)
                     }
@@ -188,8 +188,8 @@ class LayoutBackendTest {
                 val peer = executor.submit {
                     server.accept().use { socket ->
                         socket.soTimeout = 3000
-                        val input = socket.getInputStream()
-                        check(String(receiveLayoutFrame { input.read() }).contains("captureLayout"))
+                        val input = socket.getInputStream().buffered()
+                        check(String(receiveLayoutFrame(input)).contains("captureLayout"))
                     }
                 }
                 device.connect()
@@ -209,6 +209,8 @@ class LayoutBackendTest {
                 assertThat(fixture.clicks).isEqualTo(1)
                 assertThat(fixture.dumps).isEqualTo(1)
                 val lines = trace.snapshot()
+                assertThat(device.lastLayout?.get("backend")).isEqualTo("hdc-file")
+                assertThat(device.lastLayout?.get("reason")).startsWith("rpc_read_failed_")
                 assertThat(lines.first()).startsWith("step=17 layout=1 rpc=failed reason=rpc_read_failed_")
                 assertThat(lines).contains("step=17 layout=1 hdc=ok route=fallback")
                 assertThat(lines.last()).isEqualTo("step=17 input=1 kind=INPUT_TAP receipt=" + if (confirmed) "confirmed" else "unknown")
@@ -231,7 +233,7 @@ class LayoutBackendTest {
                         socket.soTimeout = 3000
                         val mapper = ObjectMapper()
                         fun reply(api: String, result: String, rotation: Int? = null) {
-                            val request = mapper.readTree(receiveLayoutFrame { socket.getInputStream().read() })
+                            val request = mapper.readTree(receiveLayoutFrame(socket.getInputStream().buffered()))
                             check(request.path("params").path("api").asText() == api)
                             if (rotation != null) check(request.path("params").path("args").get(0).asInt() == rotation)
                             val id = request.path("request_id").asText()
@@ -262,10 +264,10 @@ class LayoutBackendTest {
                 val peer = executor.submit {
                     server.accept().use { socket ->
                         socket.soTimeout = 3000
-                        val input = socket.getInputStream()
+                        val input = socket.getInputStream().buffered()
                         val output = socket.getOutputStream()
                         fun respond(api: String, result: String) {
-                            val request = String(receiveLayoutFrame { input.read() })
+                            val request = String(receiveLayoutFrame(input))
                             check(request.contains(api))
                             output.write("""{"result":$result}""".toByteArray())
                         }
