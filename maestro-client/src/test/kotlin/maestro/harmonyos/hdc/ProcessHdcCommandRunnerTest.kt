@@ -22,6 +22,43 @@ class ProcessHdcCommandRunnerTest {
         assertThat(result.stderr.trim()).isEqualTo("command error")
     }
 
+    private fun tracked(vararg args: String, limit: Int = 1024 * 1024): HdcCommandResult {
+        val timeout = Duration.ofSeconds(12)
+        val diagnostics = HdcCallDiagnostics(HdcCommandCategory.INPUT_TAP, timeout)
+        return ProcessHdcCommandRunner(limit).runObserved(
+            HdcProcessTestChild.command(*args), timeout, diagnostics, {}, drainAtExit = true,
+        )
+    }
+
+    @Test
+    fun `the journaled input path drains both streams and retains failed exit status`() {
+        val failed = tracked("failure")
+        assertThat(failed.exitCode).isEqualTo(7)
+        assertThat(failed.stdout.trim()).isEqualTo("command output")
+        assertThat(failed.stderr.trim()).isEqualTo("command error")
+        val full = tracked("flood")
+        assertThat(full.stdout).isEqualTo("x".repeat(262144))
+        assertThat(full.stderr).isEqualTo(full.stdout)
+        assertThrows(HdcOutputLimitException::class.java) { tracked("flood", limit = 1024) }
+    }
+
+    @Test
+    fun `a child holding inherited handles blocks input confirmation even after the parent exits`() {
+        TempFileHandler().use { temporary ->
+            val parent = temporary.createTempFile("hdc-input-parent", ".pid")
+            val child = temporary.createTempFile("hdc-input-child", ".pid")
+            try {
+                val error = assertThrows(HdcException::class.java) { tracked("spawn-and-exit", parent.path, child.path) }
+                assertThat(error.message).contains("unconfirmed")
+                assertStopped(parent)
+                assertStopped(child)
+            } finally {
+                stopFromPidFile(parent)
+                stopFromPidFile(child)
+            }
+        }
+    }
+
     @Test
     fun `host arguments remain literal without a command shell`() {
         val arguments = listOf(

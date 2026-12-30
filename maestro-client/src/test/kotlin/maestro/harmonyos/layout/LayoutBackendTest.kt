@@ -66,16 +66,20 @@ class LayoutBackendTest {
     fun `strict RPC uses only the unspent deadline and optional RPC still reserves the fallback`() {
         val short = Duration.ofMillis(700)
         assertThat(layoutReadBudget(short, required = true)).isEqualTo(short)
+        assertThat(layoutReadBudget(short, required = true, concurrentShard = true)).isEqualTo(short)
+        assertThat(layoutReadBudget(Duration.ofSeconds(15), required = true, concurrentShard = true)).isEqualTo(Duration.ofSeconds(8))
+        assertThat(layoutReadBudget(Duration.ofSeconds(15), required = false, concurrentShard = true)).isEqualTo(Duration.ofSeconds(2))
         assertThat(layoutReadBudget(short, required = false)).isEqualTo(Duration.ofMillis(350))
         assertThat(layoutReadBudget(Duration.ofSeconds(15), required = true)).isEqualTo(Duration.ofSeconds(4))
         assertThat(layoutReadBudget(Duration.ofSeconds(15), required = false)).isEqualTo(Duration.ofSeconds(2))
     }
 
-    @Test
-    fun `a slow required layout can finish within the caller budget without a fallback or replay`() {
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `a slow required layout can finish within the caller budget without a fallback or replay`(shard: Boolean) {
         listener().use { server ->
             val fixture = HdcFixture(server.localPort)
-            val device = fixture.device(requireLayoutRpc = true)
+            val device = fixture.device(requireLayoutRpc = true, concurrentShard = shard)
             val executor = Executors.newSingleThreadExecutor()
             try {
                 val peer = executor.submit {
@@ -83,15 +87,16 @@ class LayoutBackendTest {
                         socket.soTimeout = 5000
                         val input = socket.getInputStream().buffered()
                         check(String(receiveLayoutFrame(input)).contains("captureLayout"))
-                        // Beyond the fallback policy's 2 s cap, within the original 4 s request.
-                        Thread.sleep(2250)
+                        // Only a concurrent strict shard can exceed the single-device 4 s cap.
+                        Thread.sleep(if (shard) 4300 else 2250)
                         socket.getOutputStream().write("""{"result":{"attributes":{"text":"Late"},"children":[]}}""".toByteArray())
                         check(input.read() == -1) { "Unexpected extra request" }
                     }
                 }
                 device.connect()
-                val sample = device.hierarchy(budget)
+                val sample = device.hierarchy(if (shard) Duration.ofSeconds(8) else budget)
                 assertThat(sample.attributes["text"]).isEqualTo("Late")
+                assertThat(device.lastLayout?.get("backend")).isEqualTo("rpc")
                 assertThat(fixture.dumps).isEqualTo(0)
                 device.disconnect()
                 peer.get(5, TimeUnit.SECONDS)
@@ -294,7 +299,7 @@ class LayoutBackendTest {
         var clicks = 0
         var acknowledge = false
 
-        fun device(requireLayoutRpc: Boolean = false, extended: Boolean = false): HdcHarmonyOSDevice {
+        fun device(requireLayoutRpc: Boolean = false, extended: Boolean = false, concurrentShard: Boolean = false): HdcHarmonyOSDevice {
             val runner = HdcCommandRunner { command, _ ->
                 val response = when {
                     command.last().let { it.contains("uiInput") && it.contains("click") } -> {
@@ -319,7 +324,7 @@ class LayoutBackendTest {
                 HdcCommandResult(0, response, "")
             }
             return HdcHarmonyOSDevice(deviceId, HdcClient("hdc", runner), port, requireLayoutRpc = requireLayoutRpc,
-                accessibilityLayout = extended)
+                accessibilityLayout = extended, concurrentShard = concurrentShard)
         }
     }
 }

@@ -60,7 +60,7 @@ class HarmonyOSDriver(
     ) : this(HdcHarmonyOSDevice(deviceId, hdc, config.layoutRpcPort.also {
         require(it == null || deviceId == config.layoutRpcDevice) { "Layout RPC target differs from the selected device" }
     }, config.arkWebPort, config.arkWebBundle, config.arkWebTarget, config.automaticLayoutRpc, config.requireLayoutRpc,
-        config.accessibilityLayout), config)
+        config.accessibilityLayout, config.concurrentShard), config)
 
     @Volatile private var opened = false
     private var recording: ScreenRecording? = null

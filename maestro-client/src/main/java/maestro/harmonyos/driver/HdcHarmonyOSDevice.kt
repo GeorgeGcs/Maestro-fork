@@ -37,9 +37,12 @@ class HarmonyOSCommandException(
 
 // A fallback dump needs its share of the deadline only if it can actually run.
 // Strict mode allows one bounded read, never a second UI action or a fresh deadline.
-internal fun layoutReadBudget(remaining: Duration, required: Boolean): Duration =
-    if (required) minOf(remaining, Duration.ofSeconds(4))
-    else minOf(remaining.dividedBy(2), Duration.ofSeconds(2))
+internal fun layoutReadBudget(remaining: Duration, required: Boolean, concurrentShard: Boolean = false): Duration {
+    if (!required) return minOf(remaining.dividedBy(2), Duration.ofSeconds(2))
+    // Concurrent strict shards have no file fallback. Let the original request
+    // finish under load, but never renew its deadline or resend an input.
+    return minOf(remaining, Duration.ofSeconds(if (concurrentShard) 8 else 4))
+}
 
 /**
  * UITest command reference:
@@ -55,6 +58,7 @@ class HdcHarmonyOSDevice(
     private val automaticLayoutRpc: Boolean = false,
     private val requireLayoutRpc: Boolean = false,
     private val accessibilityLayout: Boolean = false,
+    private val concurrentShard: Boolean = false,
 ) : HarmonyOSDevice {
     private var rpcMissingAccessibility = false
     private var layoutChannel: LoopbackLayoutChannel? = null
@@ -445,7 +449,7 @@ class HdcHarmonyOSDevice(
         val query = trace?.query()
         var route = if (rpcMissingAccessibility) "rpc_missing_accessibility" else "direct"
         layoutChannel?.takeUnless { rpcMissingAccessibility }?.let { channel ->
-            val rpcBudget = layoutReadBudget(remainingBudget(deadline, timeout), requireLayoutRpc)
+            val rpcBudget = layoutReadBudget(remainingBudget(deadline, timeout), requireLayoutRpc, concurrentShard)
             if (rpcBudget >= Duration.ofMillis(1)) {
                 try {
                     val tree = channel.snapshot(rpcBudget)

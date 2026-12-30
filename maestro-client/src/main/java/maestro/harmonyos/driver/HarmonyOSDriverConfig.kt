@@ -27,6 +27,7 @@ data class HarmonyOSDriverConfig(
     val accessibilityLayout: Boolean = false,
     // A recorder can attach to an already running app, without calling launchApp.
     val layoutAppId: String? = null,
+    val concurrentShard: Boolean = false,
 ) {
     init {
         require((layoutRpcPort == null) == (layoutRpcDevice == null)) { "Set both layout RPC port and target device" }

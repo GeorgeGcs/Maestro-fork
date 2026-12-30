@@ -219,7 +219,8 @@ internal class HarmonyOsShardRunner(
             agent = report
             attempt = root.relativize(report.directory).joinToString("/")
             val session = report.sessionStarted(device)
-            HarmonyOsSessionSupport.withSession(device) { opened ->
+            val driverConfig = HarmonyOsSessionSupport.driverConfig().copy(concurrentShard = devices.size > 1)
+            HarmonyOsSessionSupport.withSession(device, config = driverConfig) { opened ->
                 preparedApp?.let { app ->
                     try {
                         app.verify(device, opened.maestro.driver as maestro.drivers.HarmonyOSDriver)

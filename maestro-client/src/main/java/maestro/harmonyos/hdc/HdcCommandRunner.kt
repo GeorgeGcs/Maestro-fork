@@ -52,7 +52,8 @@ class ProcessHdcCommandRunner(
     }
 
     internal fun runObserved(command: List<String>, timeout: Duration, diagnostics: HdcCallDiagnostics,
-                             observer: (HarmonyOSRecoveryJournal.HostProcess) -> Unit): HdcCommandResult {
+                             observer: (HarmonyOSRecoveryJournal.HostProcess) -> Unit,
+                             drainAtExit: Boolean = false): HdcCommandResult {
         require(command.isNotEmpty() && command.first().isNotBlank()) { "An executable is required" }
         require(command.none { '\u0000' in it }) { "Command arguments cannot contain NUL" }
         require(!timeout.isZero && !timeout.isNegative) { "Timeout must be positive" }
@@ -75,6 +76,9 @@ class ProcessHdcCommandRunner(
             observer(rootIdentity)
             // Finite commands must not wait for keyboard input.
             process.outputStream.close()
+            if (drainAtExit) {
+                return readTrackedInput(process, processTree, observer, deadline, timeout, diagnostics)
+            }
             diagnostics.begin(Phase.STDOUT_READ, active = false)
             val stdout = readers.submit<String> { readOutput(process.inputStream, "stdout", diagnostics, Phase.STDOUT_READ) }
             diagnostics.begin(Phase.STDERR_READ, active = false)
@@ -114,6 +118,66 @@ class ProcessHdcCommandRunner(
             runCatching { process.errorStream.close() }
             runCatching { process.outputStream.close() }
         }
+    }
+
+    /**
+     * On Windows an inherited pipe handle can keep both readers waiting for EOF
+     * long after the HDC client exits. Pump the native pipes while the client is
+     * alive, then drain the bytes it wrote before exit. No task reads past that
+     * boundary. The journal and the driver still verify their own exact receipts.
+     */
+    private fun readTrackedInput(
+        process: Process, tree: OwnedProcessTree, observer: (HarmonyOSRecoveryJournal.HostProcess) -> Unit,
+        deadline: Long, timeout: Duration, diagnostics: HdcCallDiagnostics,
+    ): HdcCommandResult {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        val err = ByteArrayOutputStream()
+        fun pump(stream: InputStream, sink: ByteArrayOutputStream, name: String, phase: Phase): Boolean {
+            try {
+                val ready = stream.available()
+                if (ready <= 0) return false
+                remainingNanos(deadline, timeout)
+                if (ready > maxOutputBytes - sink.size()) throw HdcOutputLimitException(name, maxOutputBytes)
+                val n = stream.read(buffer, 0, minOf(ready, buffer.size))
+                if (n <= 0) return false
+                sink.write(buffer, 0, n)
+                return true
+            } catch (error: Throwable) {
+                diagnostics.phaseFailed(phase, error)
+                if (error is IOException) throw HdcException("Unable to drain HDC $name", error)
+                throw error
+            }
+        }
+        diagnostics.begin(Phase.STDOUT_READ, active = false)
+        diagnostics.begin(Phase.STDERR_READ, active = false)
+        diagnostics.begin(Phase.WAIT_EXIT)
+        while (true) {
+            tree.refresh()
+            tree.identities().forEach(observer)
+            val stdout = pump(process.inputStream, out, "stdout", Phase.STDOUT_READ)
+            val stderr = pump(process.errorStream, err, "stderr", Phase.STDERR_READ)
+            val poll = TimeUnit.MILLISECONDS.toNanos(if (stdout || stderr) 1L else 20L)
+            if (process.waitFor(minOf(remainingNanos(deadline, timeout), poll), TimeUnit.NANOSECONDS)) break
+        }
+        val exit = process.exitValue()
+        diagnostics.end(Phase.WAIT_EXIT, exit = exit)
+        if (tree.identities().size > 1 && tree.hasUnconfirmedProcesses()) {
+            throw HdcException("HDC exited while an observed input process was still unconfirmed")
+        }
+        fun drain(stream: InputStream, sink: ByteArrayOutputStream, name: String, read: Phase, phase: Phase): String {
+            diagnostics.begin(phase)
+            while (pump(stream, sink, name, read)) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException("HDC output drain interrupted")
+            }
+            remainingNanos(deadline, timeout)
+            diagnostics.end(read, bytes = sink.size().toLong())
+            diagnostics.end(phase)
+            return sink.toString(Charsets.UTF_8)
+        }
+        return HdcCommandResult(exit,
+            drain(process.inputStream, out, "stdout", Phase.STDOUT_READ, Phase.DRAIN_STDOUT),
+            drain(process.errorStream, err, "stderr", Phase.STDERR_READ, Phase.DRAIN_STDERR))
     }
 
     private fun readOutput(stream: InputStream, name: String, diagnostics: HdcCallDiagnostics, phase: Phase): String {

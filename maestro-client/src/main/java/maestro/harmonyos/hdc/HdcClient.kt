@@ -249,7 +249,16 @@ class HdcClient(
                 checkResourceRecoveryReady(journal)
                 return result
             }
-            return journal.shell(arguments, finite) { wrapped -> rawShell(deviceId, wrapped, timeout, true, category = category) }
+            return journal.shell(arguments, finite) { wrapped ->
+                // Only a journaled input has both the command status and an operation-specific completion proof.
+                val input = when (category) {
+                    HdcCommandCategory.INPUT_TAP, HdcCommandCategory.INPUT_SWIPE,
+                    HdcCommandCategory.INPUT_KEY, HdcCommandCategory.INPUT_TEXT -> true
+                    else -> false
+                }
+                rawShell(deviceId, wrapped, timeout, true, category = category,
+                    drainAtExit = finite && input && System.getProperty("os.name").startsWith("Windows"))
+            }
         }
         return rawShell(deviceId, arguments, timeout, false, category = category)
     }
@@ -264,9 +273,10 @@ class HdcClient(
     }
 
     private fun rawShell(deviceId: String, arguments: List<String>, timeout: Duration, trackHost: Boolean,
-                         allowSealed: Boolean = false, category: HdcCommandCategory): HdcCommandResult {
+                         allowSealed: Boolean = false, category: HdcCommandCategory, drainAtExit: Boolean = false): HdcCommandResult {
         val command = arguments.joinToString(" ", transform = ::quoteShellArgument)
-        return execute(listOf("-t", deviceId, "shell", command), timeout, trackHost, allowSealed = allowSealed, category = category)
+        return execute(listOf("-t", deviceId, "shell", command), timeout, trackHost, allowSealed = allowSealed,
+            category = category, drainAtExit = drainAtExit)
     }
 
     fun receiveFile(
@@ -337,7 +347,7 @@ class HdcClient(
 
     private fun execute(arguments: List<String>, timeout: Duration, trackHost: Boolean = false,
         journal: HarmonyOSRecoveryJournal? = recoveryJournal, allowSealed: Boolean = false,
-        beforeDispatch: ((String) -> Unit)? = null, category: HdcCommandCategory): HdcCommandResult {
+        beforeDispatch: ((String) -> Unit)? = null, category: HdcCommandCategory, drainAtExit: Boolean = false): HdcCommandResult {
         val command = listOf(executablePath) + arguments
         // A maintenance binding may write to disk. Charge that work to the same command budget.
         val deadline = if (beforeDispatch == null) null else System.nanoTime() + timeout.toNanos()
@@ -345,7 +355,7 @@ class HdcClient(
         diagnostics.begin(HdcCallDiagnostics.Phase.DISPATCH)
         fun run(effectiveTimeout: Duration, observer: (HarmonyOSRecoveryJournal.HostProcess) -> Unit): HdcCommandResult {
             diagnostics.end(HdcCallDiagnostics.Phase.DISPATCH)
-            val result = if (runner is ProcessHdcCommandRunner) runner.runObserved(command, effectiveTimeout, diagnostics, observer)
+            val result = if (runner is ProcessHdcCommandRunner) runner.runObserved(command, effectiveTimeout, diagnostics, observer, drainAtExit)
             else {
                 diagnostics.processBudget(effectiveTimeout)
                 diagnostics.begin(HdcCallDiagnostics.Phase.CUSTOM_RUNNER)
