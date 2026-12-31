@@ -1,0 +1,12 @@
+appId: com.example.app
+---
+- doubleTapOn: Submit
+- doubleTapOn:
+    text: Submit
+    delay: 100
+- doubleTapOn:
+    text: Submit
+    delay: 0
+- tapOn:
+    text: Submit
+    repeat: 2

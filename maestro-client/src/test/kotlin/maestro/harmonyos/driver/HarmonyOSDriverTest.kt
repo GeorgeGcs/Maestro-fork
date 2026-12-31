@@ -97,6 +97,45 @@ class HarmonyOSDriverTest {
         }
     }
 
+    @Test
+    fun `native double tap keeps an explicit repeat on its own schedule`() = runBlocking {
+        val device = Device()
+        val driver = driver(device)
+        val gesture = maestro.TapRepeat(2, 100, isDoubleTapGesture = true)
+        val repeat = maestro.TapRepeat(2, 100)
+        driver.open()
+        try {
+            val app = Maestro(driver)
+            app.tap(14, 14, tapRepeat = gesture)
+            app.tap(14, 14, tapRepeat = repeat)
+            app.tap(14, 14, longPress = true, tapRepeat = gesture)
+            assertThat(device.commands.map { it[2] }).containsExactly("doubleClick", "click", "click", "longClick").inOrder()
+        } finally {
+            driver.close()
+        }
+    }
+
+    @Test fun `native CSS double tap requires a fresh hit test and never falls back on overlay`() {
+        val device = Device()
+        val driver = driver(device)
+        val node = TreeNode(mutableMapOf("arkweb-node-id" to "doc-7", "bounds" to "[0,0][20,20]"))
+        var checks = 0
+        device.cssHit = { _, _, _ -> if (++checks == 2) error("overlay") }
+        driver.open()
+        try {
+            fun tap() = runBlocking {
+                Maestro(driver).tap(node.toUiElement(), ViewHierarchy(node), cssSelector = ".action",
+                    relativeTapPoint = Point(9, 16), tapRepeat = maestro.TapRepeat(2, 100, isDoubleTapGesture = true))
+            }
+            tap()
+            assertThrows(IllegalStateException::class.java) { tap() }
+            assertThat(checks).isEqualTo(2)
+            assertThat(device.commands).containsExactly(listOf("uitest", "uiInput", "doubleClick", "9", "16"))
+        } finally {
+            driver.close()
+        }
+    }
+
     @Test fun `CSS repeat checks the original target before each physical dispatch`() {
         val device = Device()
         val driver = driver(device)

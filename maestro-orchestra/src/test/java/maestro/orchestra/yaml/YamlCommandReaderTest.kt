@@ -353,7 +353,8 @@ internal class YamlCommandReaderTest {
                 longPress = false,
                 repeat = TapRepeat(
                     repeat = 2,
-                    delay = 100L
+                    delay = 100L,
+                    isDoubleTapGesture = true
                 ),
                 label = "Tap on the important button twice"
             ),
@@ -627,7 +628,7 @@ internal class YamlCommandReaderTest {
             ),
             TapOnElementCommand(
                 selector = ElementSelector(textRegex = "Hello"),
-                repeat = TapRepeat(2, TapOnElementCommand.DEFAULT_REPEAT_DELAY),
+                repeat = TapRepeat(2, TapOnElementCommand.DEFAULT_REPEAT_DELAY, isDoubleTapGesture = true),
                 retryIfNoChange = false,
                 waitUntilVisible = false,
                 longPress = false
@@ -887,6 +888,19 @@ internal class YamlCommandReaderTest {
 
         // Verify the original description includes both the point and repeat info
         assertThat(tapCommand.originalDescription).isEqualTo("Tap x3 on \"Submit\" at 50%, 90%")
+    }
+
+    @Test
+    fun `a default double tap is distinct from an explicit delay and a repeat`(
+        @YamlFile("double_tap_dispatch.yaml") commands: List<Command>
+    ) {
+        val repeats = commands.filterIsInstance<TapOnElementCommand>().map { it.repeat }
+        assertThat(repeats).containsExactly(
+            TapRepeat(2, TapOnElementCommand.DEFAULT_REPEAT_DELAY, isDoubleTapGesture = true),
+            TapRepeat(2, 100L),
+            TapRepeat(2, 0L),
+            TapRepeat(2, TapOnElementCommand.DEFAULT_REPEAT_DELAY),
+        ).inOrder()
     }
 
     @Test

@@ -246,11 +246,13 @@ class Maestro(
     ) {
         LOGGER.info("Tapping on element: ${tapRepeat ?: ""} $element")
 
-        val checkedTap: ((Point, Boolean) -> Unit)? = if (cssSelector != null && driver is maestro.drivers.HarmonyOSDriver) {
+        val checkedTap: ((Point, Boolean, Boolean) -> Unit)? = if (cssSelector != null && driver is maestro.drivers.HarmonyOSDriver) {
             val nodeId = checkNotNull(element.treeNode.attributes["arkweb-node-id"]) {
                 "Cannot verify the ArkWeb target for CSS selector $cssSelector."
             }
-            fun(point: Point, hold: Boolean) { driver.tapArkWebTarget(cssSelector, nodeId, point, hold) }
+            fun(point: Point, hold: Boolean, doubleTap: Boolean) {
+                driver.tapArkWebTarget(cssSelector, nodeId, point, hold, doubleTap)
+            }
         } else null
         if (relativeTapPoint != null) {
             performTap(relativeTapPoint.x, relativeTapPoint.y, retryIfNoChange, longPress,
@@ -451,7 +453,7 @@ class Maestro(
         initialHierarchy: ViewHierarchy? = null,
         tapRepeat: TapRepeat? = null,
         waitToSettleTimeoutMs: Int? = null,
-        checkedTap: ((Point, Boolean) -> Unit)? = null,
+        checkedTap: ((Point, Boolean, Boolean) -> Unit)? = null,
     ): ViewHierarchy? {
         recentScroll = false // consume the scroll hint (MA-4135)
 
@@ -462,12 +464,15 @@ class Maestro(
                 maestro.harmonyos.driver.StepTransport.active()?.record("tap=retry reason=no_change")
             }
             dispatched = true
-            val repeats = if (longPress) 1 else tapRepeat?.repeat ?: 1
+            val doubleTap = driver is maestro.drivers.HarmonyOSDriver && !longPress &&
+                tapRepeat?.isDoubleTapGesture == true && tapRepeat.repeat == 2
+            val repeats = if (longPress || doubleTap) 1 else tapRepeat?.repeat ?: 1
             repeat(repeats) {
                 val duration = measureTimeMillis {
                     runInterruptible(Dispatchers.IO) {
                         when {
-                            checkedTap != null -> checkedTap(point, longPress)
+                            checkedTap != null -> checkedTap(point, longPress, doubleTap)
+                            doubleTap -> driver.doubleTap(point)
                             longPress -> driver.longPress(point)
                             else -> driver.tap(point)
                         }

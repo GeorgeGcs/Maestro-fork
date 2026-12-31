@@ -471,7 +471,7 @@ data class YamlFluentCommand(
                 val yamlDelay = (doubleTapOn as? YamlElementSelector)?.delay?.toLong()
                 val delay =
                     if (yamlDelay != null && yamlDelay >= 0) yamlDelay else TapOnElementCommand.DEFAULT_REPEAT_DELAY
-                val tapRepeat = TapRepeat(2, delay)
+                val tapRepeat = TapRepeat(2, delay, isDoubleTapGesture = yamlDelay == null)
                 listOf(tapCommand(doubleTapOn, tapRepeat = tapRepeat))
             }
 
