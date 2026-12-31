@@ -99,6 +99,43 @@ class HarmonyOsFlowCheckTest {
         }
     }
 
+    @Test fun `offline reports each mistyped property on the original child lines without loading dependencies`() {
+        val child = write("inner/child.yaml", listOf(
+            "appId: demo", "---", "- tapOn:", "    txet: '确认😄'",
+            "- runScript: missing.js", "- assertVisible:", "    teext: done",
+            "- runFlow: child.yaml",
+        ).joinToString("\r\n"))
+        val parent = flow("- runFlow: inner/child.yaml")
+        val diagnostics = check(parent, "blocked")["diagnostics"].toList()
+        assertThat(diagnostics.map { it["file"].asText() }).containsExactly(child.toString(), child.toString())
+        assertThat(diagnostics.map { it["line"].asInt() }).containsExactly(4, 7).inOrder()
+        assertThat(diagnostics.map { it["column"].asInt() }).containsExactly(5, 5)
+        assertThat(diagnostics[0]["message"].asText()).startsWith("Unknown Property: txet")
+        assertThat(diagnostics[1]["message"].asText()).startsWith("Unknown Property: teext")
+        assertThat(diagnostics.all { it["code"].asText() == "FLOW_SYNTAX" }).isTrue()
+    }
+
+    @Test fun `a failed shared child is diagnosed once and no lower priority failure clears the block`() {
+        write("one.yaml", header + "- runFlow: shared/child.yaml")
+        write("two.yaml", header + "- runFlow: shared/child.yaml")
+        val child = flow("- tapOn:\n    txet: Ok", "shared/child.yaml")
+        val issue = check(root, "blocked")["diagnostics"].single()
+        assertThat(issue["file"].asText()).isEqualTo(child.toString())
+        assertThat(issue["line"].asInt()).isEqualTo(4)
+    }
+
+    @Test fun `the catalog classifies the entire schema without advertising orchestration as a device action`() {
+        val catalog = mapper.valueToTree<JsonNode>(HarmonyOsAgentCapabilities.flowCatalog())
+        val names = mapper.readTree(maestro.orchestra.yaml.schema.FlowCommandSchema.asJson())["commands"].map { it["name"].asText() }
+        assertThat(catalog["commands"].fieldNames().asSequence().toSet()).containsExactlyElementsIn(names)
+        assertThat(catalog["commands"]["runFlow"].asText()).isEqualTo("orchestrated")
+        assertThat(catalog["commands"]["setPermissions"].asText()).isEqualTo("experimental")
+        assertThat(catalog["commands"]["assertWithAI"].asText()).isEqualTo("external")
+        assertThat(catalog["pressKeys"].map { it.asText() }).containsExactly("Back", "Home", "Enter", "Backspace",
+            "Tab", "Escape", "Volume Up", "Volume Down", "Power")
+        assertThat(catalog["recorder"].map { it.asText() }).doesNotContain("runFlow")
+    }
+
     @Test fun `all mandatory static references are checked including hooks and retries`() {
         val file = write("main.yml", """
             appId: test.example

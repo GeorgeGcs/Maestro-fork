@@ -588,6 +588,25 @@ object MaestroFlowParser {
     fun parseForInspection(flowPath: Path, flow: String, maxCommands: Int): List<MaestroCommand> =
         parseFlow(flowPath, flow, FileAccessScope.everything, resolveFiles = false, maxCommands)
 
+    /**
+     * Locate errors in the exact document that failed inspection. The normal check-syntax
+     * path resolves referenced files, which could read a changed child or an unselected
+     * dependency outside the inspector's scan budget. Keep these diagnostics source-only.
+     */
+    fun inspectionProblems(failure: FlowParseException): List<SyntaxProblem> {
+        // Per-item diagnostics pad each slice to the original line offsets. Bound that
+        // work independently of the limits for loading and walking a valid suite.
+        if (failure.content.length > 512 * 1024) return emptyList()
+        return try {
+            AllProblemsCheck(failure.content, failure.contentPath, false, FileAccessScope.everything, failure).run()
+        } catch (_: StackOverflowError) {
+            emptyList()
+        } catch (_: Exception) {
+            // An unavailable detail must never replace the original blocking error.
+            emptyList()
+        }
+    }
+
     private fun parseFlow(
         flowPath: Path, flow: String, scope: FileAccessScope, resolveFiles: Boolean,
         maxCommands: Int = Int.MAX_VALUE,
@@ -712,6 +731,7 @@ object MaestroFlowParser {
         val flowPath: Path,
         val snippet: Boolean,
         val scope: FileAccessScope,
+        val inspectionFailure: FlowParseException? = null,
     ) {
         private val ctx = parseContextFor(text, flowPath)
 
@@ -747,6 +767,7 @@ object MaestroFlowParser {
         }
 
         fun run(): List<SyntaxProblem> {
+            if (inspectionFailure != null && lines.size > 4096) return emptyList()
             val documents = try {
                 Yaml(LoaderOptions().apply { codePointLimit = Int.MAX_VALUE }).composeAll(StringReader(text)).toList()
             } catch (@Suppress("TooGenericExceptionCaught") e: RuntimeException) {
@@ -780,7 +801,7 @@ object MaestroFlowParser {
                 // The config is the item, so an error in `onFlowStart` / `onFlowComplete` is placed as a command's is.
                 firstProblem(parser, config.startMark.line + 1, config.startMark.column + 1, config) {
                     val config = parseConfig(parser, ctx)
-                    config.toCommand(flowPath, scope)
+                    config.toCommand(ResolutionContext(flowPath, config.appId, scope, resolveFiles = inspectionFailure == null))
                     emptyList<MaestroCommand>().withEnv(config.env)
                     appId = config.appId
                 }?.let { out += it }
@@ -803,6 +824,7 @@ object MaestroFlowParser {
         /** Each of [commands] on its own lines; the last one's lines end at [end] (0-based), the end of the text by default. */
         private fun commandList(commands: SequenceNode, appId: String, end: Int = lines.lastIndex): List<SyntaxProblem> {
             val items = commands.value
+            if (inspectionFailure != null && items.size > 1024) return emptyList()
             val starts = items.map { itemStartLine(it) }
             return items.flatMapIndexed { i, item ->
                 val first = starts[i]
@@ -837,7 +859,7 @@ object MaestroFlowParser {
             val column = item.startMark.column + 1
             MAPPER.createParser(input).use { parser ->
                 return firstProblem(parser, line, column, item, skipReload) {
-                    val resolution = ResolutionContext(flowPath = flowPath, appId = appId, scope = scope)
+                    val resolution = ResolutionContext(flowPath, appId, scope, resolveFiles = inspectionFailure == null)
                     read(parser).forEach { it.toCommands(resolution) }
                 }
             }
@@ -945,6 +967,7 @@ object MaestroFlowParser {
          * one-line list): the existing whole-text path, whose first problem is the only one.
          */
         private fun wholeText(): List<SyntaxProblem> {
+            inspectionFailure?.let { return listOf(problem(it, 1, 1)) }
             val found = MAPPER.createParser(text).use { parser ->
                 firstProblem(parser, 1, 1) { if (snippet) snippetWholeText() else parseFlow(flowPath, text, scope) }
             } ?: return emptyList()

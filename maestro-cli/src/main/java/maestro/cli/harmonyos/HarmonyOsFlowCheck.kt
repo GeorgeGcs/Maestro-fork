@@ -6,6 +6,7 @@ import maestro.orchestra.error.InvalidFlowFile
 import maestro.orchestra.error.ValidationError
 import maestro.orchestra.yaml.FlowCommandLimitExceeded
 import maestro.orchestra.yaml.FlowParseException
+import maestro.orchestra.yaml.MaestroFlowParser
 import maestro.utils.FileAccessScope
 import maestro.utils.PathOutsideScope
 import java.nio.charset.CharacterCodingException
@@ -66,6 +67,7 @@ object HarmonyOsFlowCheck {
 }
 
 internal class FlowCheckReport {
+    private val syntaxFiles = mutableSetOf<Path>()
     val screenshots = ScreenshotChecks()
     private val diagnostics = mutableListOf<Map<String, Any>>()
     val findings: List<Map<String, Any>> get() = diagnostics
@@ -146,8 +148,7 @@ internal class FlowCheckReport {
             val parse = generateSequence<Throwable>(error) { it.cause }.take(32).filterIsInstance<FlowParseException>().firstOrNull()
             val message = error.message?.takeIf(String::isNotBlank) ?: error.javaClass.simpleName
             when {
-                parse != null -> issue("FLOW_SYNTAX", "${parse.title}. ${parse.errorMessage.lineSequence().firstOrNull().orEmpty()}",
-                    parse.contentPath, line = parse.location.lineNr, column = parse.location.columnNr)
+                parse != null -> syntaxFailure(parse)
                 error is FlowInputProblem -> issue(error.code, message, error.file, error.info)
                 error is InvalidFlowFile -> issue("INVALID_INPUT", message, error.flowPath)
                 error is FlowCommandLimitExceeded -> issue("LIMIT_EXCEEDED", message, error.path?.let(Path::of) ?: file)
@@ -156,6 +157,21 @@ internal class FlowCheckReport {
                     error is CharacterCodingException || error is PatternSyntaxException -> issue("INVALID_INPUT", message, file)
                 else -> issue("CHECK_ERROR", "Unable to inspect the Flow (${error.javaClass.simpleName}).", file)
             }
+        }
+    }
+
+    private fun syntaxFailure(parse: FlowParseException) {
+        if (!syntaxFiles.add(parse.contentPath.toAbsolutePath().normalize())) return
+        val details = MaestroFlowParser.inspectionProblems(parse)
+        if (details.isEmpty()) {
+            issue("FLOW_SYNTAX", "${parse.title}. ${parse.errorMessage.lineSequence().firstOrNull().orEmpty()}",
+                parse.contentPath, line = parse.location.lineNr, column = parse.location.columnNr)
+            return
+        }
+        for (problem in details) {
+            if (exhausted) break
+            val message = if (problem.message.isEmpty()) problem.title else "${problem.title}: ${problem.message}"
+            issue("FLOW_SYNTAX", message, problem.file, line = problem.line, column = problem.column)
         }
     }
 }

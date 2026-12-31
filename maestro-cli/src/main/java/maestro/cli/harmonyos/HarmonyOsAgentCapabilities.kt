@@ -1,6 +1,8 @@
 package maestro.cli.harmonyos
 
 import com.fasterxml.jackson.databind.JsonNode
+import maestro.KeyCode
+import maestro.harmonyos.driver.HarmonyOSCommandInputs
 import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.harmonyos.driver.HarmonyOSBundleMetadata
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
@@ -290,5 +292,32 @@ internal class HarmonyOsAgentCapabilities(
         // Maestro also has host-only commands and aliases. Absence from this list does not
         // establish lack of support. Keep offline inspection independent of the HDC probe.
         val unsupportedCommands = commands.filter { it.implementation == "unsupported" }.mapTo(mutableSetOf()) { it.name }
+
+        /** Build-time catalog. This does not expand agent.action or change agent.describe. */
+        @JvmStatic
+        fun flowCatalog(): Map<String, Any> {
+            val declarations = commands.filterNot { it.name == "installApp" }
+                .associateTo(sortedMapOf()) { it.name to it.implementation }
+            // Keep host commands explicit: a new upstream command must be classified before export.
+            for (name in listOf("doubleTapOn", "assertTrue", "pasteText", "inputRandomText", "inputRandomNumber",
+                "inputRandomEmail", "inputRandomPersonName", "inputRandomCityName", "inputRandomCountryName",
+                "inputRandomColorName", "action", "runFlow", "repeat", "copyTextFrom", "setClipboard",
+                "runScript", "waitForAnimationToEnd", "evalScript", "retry")) {
+                check(declarations.put(name, "orchestrated") == null)
+            }
+            for (name in listOf("assertNoDefectsWithAI", "assertWithAI", "extractTextWithAI")) {
+                check(declarations.put(name, "external") == null)
+            }
+            val keys = KeyCode.entries.mapNotNull { key ->
+                try {
+                    HarmonyOSCommandInputs.keyEvent(key)
+                    key.description
+                } catch (_: UnsupportedOperationException) {
+                    null
+                }
+            }
+            return linkedMapOf("commands" to declarations, "pressKeys" to keys,
+                "recorder" to commands.filter { it.recorder }.map { it.name })
+        }
     }
 }
