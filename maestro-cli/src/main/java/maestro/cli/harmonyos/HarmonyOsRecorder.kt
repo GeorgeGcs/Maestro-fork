@@ -115,6 +115,7 @@ internal class HarmonyOsRecorder(
         val width: Int, val height: Int, val nodes: Map<String, TreeNode>, val excludedBounds: List<Bounds>, val editor: Boolean)
     private data class ScopedHierarchy(val comparison: TreeNode, val excludedIds: Set<String>, val excludedBounds: List<Bounds>)
     private var current: Snapshot? = null
+    private var watched: HarmonyOsSelectorWatch? = null
 
     private val driver = maestro.driver as HarmonyOSDriver
     private val webPreview = HarmonyOsWebPreview(config.appId, webEnvironment)
@@ -238,7 +239,8 @@ internal class HarmonyOsRecorder(
         val id = UUID.randomUUID().toString()
         val screenshot = Base64.getEncoder().encodeToString(screen.png)
         budget.remaining()
-        current = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds, preview)
+        val captured = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds, preview)
+        current = captured
         return mutableMapOf<String, Any>(
             "snapshotId" to id, "width" to screen.width, "height" to screen.height,
             "screenshot" to mapOf("mimeType" to "image/png", "base64" to screenshot),
@@ -246,6 +248,8 @@ internal class HarmonyOsRecorder(
         ).apply {
             if (preview) {
                 put("selectorPreviewVersion", 1)
+                put("selectorWatchVersion", 1)
+                watched?.let { put("selectorHealth", compare(captured, it)) }
                 driver.lastLayout?.let { put("layout", it) }
                 webPreview.describe(before)?.let { put("webContext", it) }
             }
@@ -267,6 +271,33 @@ internal class HarmonyOsRecorder(
 
     // Inspect the exact same snapshot as an action, including non-selectable nodes that
     // might also match. Never ask the device for a second layout to populate the panel.
+    private fun compare(snapshot: Snapshot, watch: HarmonyOsSelectorWatch): Map<String, Any> =
+        watch.compare(snapshot.id, snapshot.root, config.appId, snapshot.nodes,
+            matching(watch.field, watch.pattern, snapshot.root.aggregate()))
+
+    override fun watchSelector(parameters: JsonNode): Any {
+        val snapshot = requireSnapshot(parameters.requiredText("snapshotId"))
+        if (!snapshot.editor) throw RecorderError("INVALID_PARAMS", "Only editor snapshots support comparison.")
+        if (parameters.has("clear")) {
+            parameters.onlyFields("snapshotId", "clear")
+            if (!parameters["clear"].isBoolean || !parameters["clear"].asBoolean()) {
+                throw RecorderError("INVALID_PARAMS", "Expected clear=true.")
+            }
+            watched = null
+            return mapOf("snapshotId" to snapshot.id, "cleared" to true)
+        }
+        parameters.onlyFields("snapshotId", "nodeId", "selectorSource")
+        val path = parameters.requiredText("nodeId")
+        val node = snapshot.nodes[path] ?: throw RecorderError("INVALID_PARAMS", "Unknown node in this snapshot.")
+        val source = parameters.requiredText("selectorSource")
+        // Rebuild the exact literal in the CLI. Never accept a caller-supplied regex or YAML.
+        val (field, pattern) = selector(node, snapshot.root.aggregate(), source)
+        val watch = HarmonyOsSelectorWatch.start(field, source, pattern, snapshot.root, config.appId, node)
+        val result = compare(snapshot, watch)
+        watched = watch
+        return result
+    }
+
     override fun previewSelector(snapshotId: String, nodeId: String): Any {
         val snapshot = requireSnapshot(snapshotId)
         if (!snapshot.editor) throw RecorderError("INVALID_PARAMS", "Only editor snapshots support selector previews.")

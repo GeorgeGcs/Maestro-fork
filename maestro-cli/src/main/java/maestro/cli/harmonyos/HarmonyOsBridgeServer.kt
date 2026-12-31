@@ -44,6 +44,8 @@ internal interface RecorderConnection {
         throw RecorderError("UNKNOWN_METHOD", "This recorder does not support WebView inspection.")
     fun previewSelector(snapshotId: String, nodeId: String): Any =
         throw RecorderError("UNKNOWN_METHOD", "This recorder does not support selector previews.")
+    fun watchSelector(parameters: JsonNode): Any =
+        throw RecorderError("UNKNOWN_METHOD", "This recorder does not support selector comparison.")
     fun action(parameters: JsonNode): Any
 }
 
@@ -102,7 +104,7 @@ internal class HarmonyOsBridgeServer(
                             request.params.onlyFields()
                             success(request, mapOf("disconnected" to true))
                         }
-                        "snapshot", "previewSelector", "inspectWeb", "action" -> throw RecorderError("NOT_CONNECTED", "Connect to a device first.")
+                        "snapshot", "previewSelector", "watchSelector", "inspectWeb", "action" -> throw RecorderError("NOT_CONNECTED", "Connect to a device first.")
                         else -> throw RecorderError("UNKNOWN_METHOD", "Unknown bridge method: ${request.method}")
                     }
                 } catch (error: Exception) {
@@ -216,6 +218,7 @@ internal class HarmonyOsBridgeServer(
                             request.params.requiredText("snapshotId"), request.params.requiredText("nodeId"),
                         ))
                     }
+                    "watchSelector" -> success(request, connection.watchSelector(request.params))
                     "action" -> success(request, connection.action(request.params))
                     "connect" -> throw RecorderError("ALREADY_CONNECTED", "Disconnect the current device before connecting again.")
                     else -> throw RecorderError("UNKNOWN_METHOD", "Unknown bridge method: ${request.method}")

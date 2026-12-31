@@ -28,6 +28,18 @@ class HarmonyOsBridgeServerTest {
     }
 
     @Test
+    fun `selector watch is routed only on the editor connection without a new snapshot or action`() {
+        val backend = Backend()
+        val params = mapOf("snapshotId" to "s", "nodeId" to "0.1", "selectorSource" to "resource-id")
+        val result = run(backend, listOf(request(1, "watchSelector", params), connect(2),
+            request(3, "watchSelector", params), request(4, "disconnect")))
+        assertThat(result[0]["error"]["code"].asText()).isEqualTo("NOT_CONNECTED")
+        assertThat(result[2]["result"]["source"].asText()).isEqualTo("resource-id")
+        assertThat(backend.snapshots).isEqualTo(0)
+        assertThat(backend.actions).isEqualTo(0)
+    }
+
+    @Test
     fun `discovery works without a connection and explicit disconnect is acknowledged after release`() {
         val backend = Backend()
         val result = run(backend, listOf(request(1, "devices"), connect(2), request(3, "disconnect"), request(4, "disconnect")))
@@ -136,6 +148,8 @@ class HarmonyOsBridgeServerTest {
             closed = false
             try {
                 block(object : RecorderConnection {
+                    override fun watchSelector(parameters: JsonNode): Any =
+                        mapOf("source" to parameters["selectorSource"].asText())
                     override fun previewSelector(snapshotId: String, nodeId: String): Any =
                         mapOf("nodeId" to nodeId, "snapshotId" to snapshotId)
                     override fun snapshot(stopRequested: () -> Boolean): Any { snapshots++; return mapOf("snapshotId" to "fixture") }

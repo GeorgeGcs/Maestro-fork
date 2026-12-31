@@ -148,6 +148,80 @@ class HarmonyOsRecorderTest {
     }
 
     @Test
+    fun `watch uses literal Maestro matches including hidden duplicates and never sends a new device command`() =
+        fixture { recorder, device, _ ->
+            fun row(x: Int, label: String, id: String = "row.a") = TreeNode(mutableMapOf(
+                "class" to "Button", "resource-id" to id, "text" to label, "bounds" to "[$x,5][${x+30},25]"))
+            fun show(vararg children: TreeNode): JsonNode {
+                device.queryTree = { TreeNode(mutableMapOf("bounds" to "[0,0][80,120]",
+                    "bundleName" to "org.example.recorder"), children.toList()) }
+                return json(recorder.previewSnapshot())
+            }
+            val initial = show(row(0, "选择"), row(40, "选择", "row.b"))
+            val request = json(mapOf("snapshotId" to initial["snapshotId"], "nodeId" to "0.0", "selectorSource" to "resource-id"))
+            val reads = device.reads
+            val pinned = json(recorder.watchSelector(request))
+            assertThat(pinned["status"].asText()).isEqualTo("UNIQUE")
+            assertThat(device.reads).isEqualTo(reads)
+            val new = show(row(0, "选择", "row.b"), row(40, "Select"))["selectorHealth"]
+            assertThat(new["status"].asText()).isEqualTo("UNIQUE")
+            assertThat(new["labelChanged"].asBoolean()).isTrue()
+            assertThat(new["moved"].asBoolean()).isTrue()
+            assertThat(new.toString()).doesNotContain("Select")
+            assertThat(assertThrows<RecorderError> { recorder.watchSelector(request) }.code).isEqualTo("STALE_SNAPSHOT")
+            // A dot is literal. ID matching is case-insensitive and also matches the short suffix.
+            assertThat(show(row(0, "选择", "rowXa"))["selectorHealth"]["status"].asText()).isEqualTo("MISSING")
+            // An unrelated sibling changes the path, but not the actual hit point.
+            val unchanged = show(row(40, "clock", "time"), row(0, "选择"))["selectorHealth"]
+            assertThat(unchanged["moved"].asBoolean()).isFalse()
+            assertThat(unchanged["labelChanged"].asBoolean()).isFalse()
+            val labelled = row(0, "").also { it.attributes["accessibilityText"] = "选择" }
+            assertThat(show(labelled)["selectorHealth"]["labelChanged"].asBoolean()).isFalse()
+            val replacedLabel = row(0, "").also { it.attributes["accessibilityText"] = "Pick" }
+            assertThat(show(replacedLabel)["selectorHealth"]["labelChanged"].asBoolean()).isTrue()
+            assertThat(show(row(0, "选择").copy(enabled = false))["selectorHealth"]["status"].asText()).isEqualTo("DISABLED")
+            val replaced = row(0, "选择").also { it.attributes["class"] = "Text" }
+            assertThat(show(replaced)["selectorHealth"]["status"].asText()).isEqualTo("CHANGED")
+            val hidden = TreeNode(mutableMapOf("resource-id" to "pkg/ROW.A"), listOf(row(40, "child", "other")))
+            assertThat(show(hidden)["selectorHealth"]["status"].asText()).isEqualTo("HIDDEN")
+            val duplicate = show(row(0, "选择"), hidden)["selectorHealth"]
+            assertThat(duplicate["status"].asText()).isEqualTo("AMBIGUOUS")
+            assertThat(duplicate["count"].asInt()).isEqualTo(2)
+            val covered = show(row(0, "选择"), row(0, "遮挡", "overlay"))
+            assertThat(covered["selectorHealth"]["status"].asText()).isEqualTo("COVERED")
+            recorder.watchSelector(json(mapOf("snapshotId" to covered["snapshotId"], "clear" to true)))
+            assertThat(show(row(0, "选择")).has("selectorHealth")).isFalse()
+            assertThat(device.commands.none { "uiInput" in it }).isTrue()
+        }
+
+    @Test
+    fun `watch is editor only and detects a change of WebView even when the label stays unique`() =
+        fixture { recorder, device, _ ->
+            fun view(id: String, bundle: String) = TreeNode(mutableMapOf("bundleName" to bundle,
+                "hostWindowId" to "2", "class" to "Web", "resource-id" to id, "bounds" to "[0,0][80,120]"),
+                listOf(TreeNode(mutableMapOf("text" to "Confirm", "bounds" to "[1,1][50,20]"))))
+            fun request(frame: JsonNode) =
+                json(mapOf("snapshotId" to frame["snapshotId"], "nodeId" to "0.0", "selectorSource" to "text"))
+            device.queryTree = { view("main", "org.example.recorder") }
+            val agent = json(recorder.snapshot())
+            assertThat(agent.has("selectorWatchVersion")).isFalse()
+            assertThrows<RecorderError> { recorder.watchSelector(request(agent)) }
+            recorder.watchSelector(request(json(recorder.previewSnapshot())))
+            device.queryTree = { view("second", "org.example.recorder") }
+            assertThat(json(recorder.previewSnapshot())["selectorHealth"]["status"].asText()).isEqualTo("WEB_CHANGED")
+            device.queryTree = { view("other", "org.other.app") }
+            val foreign = json(recorder.previewSnapshot())
+            assertThat(foreign["selectorHealth"]["status"].asText()).isEqualTo("FOREIGN")
+            assertThrows<RecorderError> { recorder.watchSelector(request(foreign)) }
+            assertThat(json(recorder.snapshot()).has("selectorHealth")).isFalse()
+            device.queryTree = { view("", "org.example.recorder") }
+            val unbound = json(recorder.previewSnapshot())
+            val unresolved = json(recorder.watchSelector(request(unbound)))
+            assertThat(unresolved["status"].asText()).isEqualTo("WEB_UNKNOWN")
+            assertThat(json(recorder.previewSnapshot())["selectorHealth"]["status"].asText()).isEqualTo("WEB_UNKNOWN")
+        }
+
+    @Test
     fun `preview and action agree on durable ID priority and explicit selection without another layout read`() = fixture { recorder, device, _ ->
         device.queryTree = {
             TreeNode(mutableMapOf("bounds" to "[5,5][75,30]", "resource-id" to "Button(3)@0x1234abcd",
