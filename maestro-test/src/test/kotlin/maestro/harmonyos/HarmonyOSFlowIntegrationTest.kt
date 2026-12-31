@@ -14,6 +14,10 @@ import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.hdc.HdcClient
 import maestro.orchestra.MaestroCommand
 import maestro.orchestra.Orchestra
+import maestro.orchestra.debug.CommandOutcome
+import maestro.orchestra.debug.ExecutionContext
+import maestro.orchestra.debug.ExecutionEvent
+import maestro.orchestra.debug.OrchestraListener
 import maestro.orchestra.util.Env.withEnv
 import maestro.orchestra.yaml.YamlCommandReader
 import maestro.utils.FileAccessScope
@@ -82,6 +86,11 @@ class HarmonyOSFlowIntegrationTest {
             assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
             // Assertion, real selector recheck, and two fresh post-input observations.
             assertThat(flow.device.layoutCount - before).isEqualTo(4)
+            val timings = flow.transport.filter { " metrics " in it }
+            assertThat(timings.count { " firstTarget=" in it }).isEqualTo(1)
+            assertThat(timings.single { " firstTarget=" in it }).endsWith("firstTarget=SAME")
+            assertThat(timings.single { " confirmUs=" in it })
+                .matches("step=[0-9]+ metrics lookupUs=[0-9]+ confirmUs=[0-9]+ inputUs=[0-9]+ settleUs=[0-9]+")
             assertThat(flow.device.tapPoints).containsExactly(Point(200, 160))
             assertThat(flow.device.state).isEqualTo(SimulatedHarmonyOSDevice.State.FORM)
         }
@@ -104,6 +113,7 @@ class HarmonyOSFlowIntegrationTest {
             val before = flow.device.layoutCount
             assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
             assertThat(flow.device.layoutCount - before).isEqualTo(5)
+            assertThat(flow.transport.single { " firstTarget=" in it }).endsWith("firstTarget=FIRST_MISSING")
             assertThat(flow.device.tapCount).isEqualTo(1)
         }
     }
@@ -333,7 +343,17 @@ class HarmonyOSFlowIntegrationTest {
             )
             driver.open()
             Maestro(driver).use { maestro ->
+                val transport = mutableListOf<String>()
+                val recorder = object : OrchestraListener {
+                    override fun onCommandExecutionFinished(
+                        cmd: MaestroCommand, context: ExecutionContext, outcome: CommandOutcome,
+                        startedAt: Long, finishedAt: Long, event: ExecutionEvent,
+                    ) {
+                        transport += event.transport
+                    }
+                }
                 val orchestra = Orchestra(
+                    listeners = listOf(recorder),
                     maestro = maestro,
                     artifactsDir = artifacts,
                     lookupTimeoutMs = 0L,
@@ -341,7 +361,7 @@ class HarmonyOSFlowIntegrationTest {
                     scope = scope,
                     beforeCommand = if (debug) { _, _ -> } else null,
                 )
-                block(FlowFixture(device, commands, orchestra, workspace, artifacts))
+                block(FlowFixture(device, commands, orchestra, workspace, artifacts, transport))
             }
         }
     }
@@ -352,6 +372,7 @@ class HarmonyOSFlowIntegrationTest {
         val orchestra: Orchestra,
         val workspace: Path,
         val artifacts: Path,
+        val transport: List<String>,
     )
 
     private companion object {

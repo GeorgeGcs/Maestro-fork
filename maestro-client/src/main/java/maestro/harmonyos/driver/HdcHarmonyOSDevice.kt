@@ -6,6 +6,7 @@ import maestro.ScreenRecording
 import okio.Sink
 import maestro.harmonyos.hdc.HdcClient
 import maestro.harmonyos.hdc.HdcCommandCategory
+import maestro.harmonyos.hdc.InlineDeviceFile
 import maestro.harmonyos.hdc.HdcCommandException
 import maestro.harmonyos.hdc.HdcException
 import maestro.harmonyos.hdc.HdcTimeoutException
@@ -442,7 +443,23 @@ class HdcHarmonyOSDevice(
         check(current == existing.copy(granted = allow)) { "The device did not verify the requested permission state." }
     }
 
-    private fun nativeHierarchy(deadline: Long, timeout: Duration): TreeNode {
+    /** For a single native selector read. Do not reuse dimensions across reads or RPC / Web contexts. */
+    internal fun layoutWithDisplay(timeout: Duration): Pair<TreeNode, Pair<Int, Int>?>? {
+        if (layoutChannel != null || requireLayoutRpc || arkWeb != null || !hdc.canStreamLayout() ||
+            System.getenv("MAESTRO_HARMONYOS_LAYOUT_DISPLAY_INLINE")?.trim() == "false") return null
+        var size: Pair<Int, Int>? = null
+        verifiedArkWebLayout = null
+        val root = nativeHierarchy(System.nanoTime() + timeout.toNanos(), timeout) { dump ->
+            size = primaryDisplaySize(dump)
+        }
+        return arkWebFallback(root) to size
+    }
+
+    private fun nativeHierarchy(
+        deadline: Long,
+        timeout: Duration,
+        onDisplay: ((String) -> Unit)? = null,
+    ): TreeNode {
         val trace = StepTransport.active()
         lastLayout = null
         val started = System.nanoTime()
@@ -481,6 +498,7 @@ class HdcHarmonyOSDevice(
         if (requireLayoutRpc && rpcMissingAccessibility) throw HdcException("Required UITest layout RPC lacks accessibilityText.")
         if (requireLayoutRpc) throw HdcException("Required UITest layout RPC could not read the hierarchy: $layoutReason")
         val budget = remainingBudget(deadline, timeout)
+        val fallbackStarted = if (trace != null && route != "direct") System.nanoTime() else null
         return try {
             val reader = HierarchyReader(
                 hdc, deviceId,
@@ -489,7 +507,7 @@ class HdcHarmonyOSDevice(
                 totalTimeout = budget,
                 accessibilityLayout = accessibilityLayout,
             )
-            reader.read().also {
+            reader.read(hdc.canStreamLayout(), onDisplay).also {
                 val reason = if (route == "direct" || route == "fallback") layoutReason else route
                 layoutRead(if (reader.inlineTransfer) "hdc-inline" else "hdc-file", reason, started)
                 trace?.record("layout=$query hdc=ok route=$route")
@@ -497,6 +515,8 @@ class HdcHarmonyOSDevice(
         } catch (error: Exception) {
             trace?.record("layout=$query hdc=failed route=$route")
             throw error
+        } finally {
+            if (fallbackStarted != null) trace?.addTime(StepTransport.Phase.FALLBACK, System.nanoTime() - fallbackStarted)
         }
     }
 
@@ -606,6 +626,7 @@ class HdcHarmonyOSDevice(
         val action = "input=${trace.input()} kind=${HdcCommandCategory.shell(arguments)}"
         trace.record("$action hdc=requested")
         var receipt = "unknown"
+        val started = System.nanoTime()
         return try {
             executeWithReceipt(arguments, timeout, false) { receipt = it }.also {
                 trace.record("$action receipt=confirmed")
@@ -613,6 +634,8 @@ class HdcHarmonyOSDevice(
         } catch (error: Exception) {
             trace.record("$action receipt=$receipt")
             throw error
+        } finally {
+            trace.addTime(StepTransport.Phase.INPUT, System.nanoTime() - started)
         }
     }
 
@@ -699,7 +722,11 @@ class HdcHarmonyOSDevice(
 
     override fun screenshot(timeout: Duration): ByteArray = captureScreen(timeout, null)
 
-    private fun captureScreen(timeout: Duration, dimensions: Pair<Int, Int>?): ByteArray {
+    internal fun captureScreen(
+        timeout: Duration,
+        dimensions: Pair<Int, Int>?,
+        inline: Boolean = hdc.canStreamScreenshot(),
+    ): ByteArray {
         checkInterrupted()
         require(!timeout.isZero && !timeout.isNegative) { "Screenshot timeout must be positive" }
         val deadline = System.nanoTime() + timeout.toNanos()
@@ -710,13 +737,37 @@ class HdcHarmonyOSDevice(
         var captureAttempted = false
         var failure: Throwable? = null
         try {
-            localDirectory = files.createTempDirectory("maestro-harmonyos-screen-").toPath()
-            localPath = localDirectory.resolve("screen.png")
-            captureAttempted = true
             val command = if (dimensions == null) listOf("uitest", "screenCap", "-p", remotePath)
                 else listOf("snapshot_display", "-f", remotePath, "-w", dimensions.first.toString(),
                     "-h", dimensions.second.toString(), "-t", "png")
-            execute(command, remainingBudget(deadline, timeout))
+            captureAttempted = true
+            if (inline) {
+                val stream = InlineDeviceFile(remotePath)
+                // Enable only with a session journal. A valid payload alone does not prove command completion.
+                val result = try {
+                    hdc.shellFinite(deviceId, stream.command(command), remainingBudget(deadline, timeout),
+                        finite = true, category = HdcCommandCategory.SCREEN_CAPTURE)
+                } catch (error: HdcCommandException) {
+                    throw HdcCommandException(error.result.copy(stdout = "", stderr = ""), error.confirmedRemoteExitCode)
+                }
+                if (DEVICE_FAILURE.containsMatchIn(stream.diagnostics(result.stdout)) ||
+                    DEVICE_FAILURE.containsMatchIn(result.stderr)) {
+                    throw HdcException("Device reported a screenshot failure")
+                }
+                checkInterrupted()
+                val bytes = stream.read(result.stdout, MAX_SCREENSHOT_BYTES)
+                if (bytes != null) {
+                    captureAttempted = false
+                    hdc.forgetTemporaryFile(remotePath)
+                    remainingBudget(deadline, timeout)
+                    return bytes
+                }
+                // Large file or unavailable shell utilities. Receive the very same capture.
+            } else {
+                execute(command, remainingBudget(deadline, timeout))
+            }
+            localDirectory = files.createTempDirectory("maestro-harmonyos-screen-").toPath()
+            localPath = localDirectory.resolve("screen.png")
             hdc.receiveFile(deviceId, remotePath, localPath, remainingBudget(deadline, timeout))
             checkInterrupted()
             if (!Files.isRegularFile(localPath, LinkOption.NOFOLLOW_LINKS)) {

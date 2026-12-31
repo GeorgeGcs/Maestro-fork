@@ -1,63 +1,38 @@
 package maestro.harmonyos.layout
 
-import maestro.harmonyos.hdc.HdcClient
-import java.security.MessageDigest
-import java.util.Base64
+import maestro.harmonyos.hdc.HdcException
+import maestro.harmonyos.hdc.InlineDeviceFile
 
-/**
- * A fresh dump in the session's registered scratch file, returned by the same
- * tracked shell invocation. The outer journal still has to confirm completion.
- * Large files and older shells leave the original file for HDC file recv.
- */
-internal class InlineLayout(private val path: String) {
-    private val token = "MAESTRO_LAYOUT_" + path.substringAfterLast("layout-").removeSuffix(".json")
+/** Keep the layout-specific failure type for existing readers. */
+internal class InlineLayout(private val path: String, private val display: Boolean = false) {
+    private val stream = InlineDeviceFile(path)
+    private val separator = "MAESTRO_DISPLAY_" + path.substringAfterLast("layout-").removeSuffix(".json")
 
-    init {
-        require(path.matches(Regex("/data/local/tmp/maestro-(?:session-[0-9a-f-]{36}/files/)?layout-[0-9a-f-]{36}\\.json")))
-    }
-
-    // Leave space for Base64 line breaks, diagnostics and the recovery receipt
-    // under ProcessHdcCommandRunner's 4 MiB output cap.
     fun command(extended: Boolean): List<String> {
-        val dump = layoutDumpArgs(path, extended).joinToString(" ") { HdcClient.quoteShellArgument(it) }
-        val script = """
-            p='$path'
-            [ ! -L "${'$'}p" ] && [ ! -e "${'$'}p" ] || exit 121
-            $dump || exit $?
-            [ -f "${'$'}p" ] && [ ! -L "${'$'}p" ] || exit 0
-            command -v base64 >/dev/null && command -v sha256sum >/dev/null && command -v wc >/dev/null || exit 0
-            n=$(wc -c < "${'$'}p") || exit 0
-            [ "${'$'}n" -gt 0 ] && [ "${'$'}n" -le $LIMIT ] || exit 0
-            hash=$(sha256sum < "${'$'}p") || exit 0
-            printf '\n$token %s %s\n' "${'$'}n" "${'$'}{hash%% *}" || exit 122
-            base64 "${'$'}p" && rm -f "${'$'}p" && [ ! -e "${'$'}p" ] && [ ! -L "${'$'}p" ] || exit 123
-            printf '\n$token done\n'
-        """.trimIndent().replace('\n', ';')
-        return listOf("sh", "-c", script)
+        val parts = stream.command(layoutDumpArgs(path, extended))
+        if (!display) return parts
+        // Some builds omit the session fields when hidumper is piped. Write to the shell's stdout.
+        val prefix = "hidumper -s DisplayManagerService -a -a 2>/dev/null; printf '\\n$separator %s\\n' \"\$?\"; "
+        return parts.dropLast(1) + (prefix + parts.last())
     }
 
-    fun diagnostics(output: String): String = output.substringBefore(token)
-
-    fun read(output: String, limit: Int): ByteArray? {
-        val start = output.indexOf(token)
-        if (start < 0) return null
-        val headerEnd = output.indexOf('\n', start)
-        if (headerEnd < 0) invalid()
-        val header = output.substring(start, headerEnd).trimEnd('\r').split(' ')
-        if (header.size != 3 || header[0] != token) invalid()
-        val size = header[1].toIntOrNull()?.takeIf { it in 1..minOf(limit, LIMIT) } ?: invalid()
-        val end = output.indexOf("\n$token done", headerEnd + 1)
-        if (end < 0 || output.substring(end).trimEnd('\r', '\n') != "\n$token done") invalid()
-        val encoded = output.substring(headerEnd + 1, end).replace("\r", "").replace("\n", "")
-        if (encoded.length != 4 * ((size + 2) / 3)) invalid()
-        val bytes = try { Base64.getDecoder().decode(encoded) } catch (_: IllegalArgumentException) { invalid() }
-        if (bytes.size != size || java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)) != header[2]) invalid()
-        return bytes
+    fun displayDump(output: String): String? {
+        if (!display) return null
+        val end = output.indexOf("\n$separator ")
+        if (end !in 1..96 * 1024 || output.lastIndexOf(separator) != end + 1) return null
+        if (output.substringAfter("\n$separator ").substringBefore('\n').trimEnd('\r') != "0") return null
+        return output.substring(0, end)
     }
 
-    private fun invalid(): Nothing = throw HierarchyReadException("Inline UITest layout failed length, checksum or completion checks")
+    fun diagnostics(output: String): String {
+        if (!display) return stream.diagnostics(output)
+        val content = output.substringAfter("\n$separator ", "").substringAfter('\n', "")
+        return stream.diagnostics(content)
+    }
 
-    companion object {
-        const val LIMIT = 1024 * 1024
+    fun read(output: String, limit: Int): ByteArray? = try {
+        stream.read(output, limit)
+    } catch (error: HdcException) {
+        throw HierarchyReadException("Inline UITest layout failed length, checksum or completion checks", error)
     }
 }

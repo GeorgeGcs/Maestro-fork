@@ -142,7 +142,20 @@ class HarmonyOSDriver(
             query { device.displaySize(config.commandTimeout) }
         } else null
         val (width, height) = size ?: capture(config.commandTimeout).image.let { it.width to it.height }
-        return DeviceInfo(Platform.HARMONYOS, width, height, width, height).also { lastDeviceInfo = it }
+        return rememberSize(width, height)
+    }
+
+    private fun rememberSize(width: Int, height: Int) =
+        DeviceInfo(Platform.HARMONYOS, width, height, width, height).also { lastDeviceInfo = it }
+
+    internal fun readVisibleLayout(): ViewHierarchy? {
+        if (!useDisplaySize || device !is HdcHarmonyOSDevice) return null
+        requireOpen()
+        val (root, size) = query {
+            device.layoutWithDisplay(config.commandTimeout)?.also { lastHierarchy = HierarchySample(it.first, System.nanoTime()) }
+        } ?: return null
+        val info = if (size == null) deviceInfo() else rememberSize(size.first, size.second)
+        return ViewHierarchy(root.filterOutOfBounds(info.widthGrid, info.heightGrid) ?: root)
     }
 
     private var activeAppId: String? = null
@@ -386,7 +399,7 @@ class HarmonyOSDriver(
 
     override fun takeScreenshot(out: Sink, compressed: Boolean) {
         requireOpen()
-        val bytes = capture(config.commandTimeout).bytes
+        val bytes = StepTransport.measure(StepTransport.Phase.SCREENSHOT) { capture(config.commandTimeout).bytes }
         val buffer = Buffer().write(bytes)
         out.write(buffer, bytes.size.toLong())
         out.flush()
@@ -451,6 +464,7 @@ class HarmonyOSDriver(
             val started = System.nanoTime()
             val current = hierarchy()
             previousSampleNanos = System.nanoTime() - started
+            StepTransport.active()?.sampled(current)
             if (System.nanoTime() >= deadline) return null
             if (previous == current) return ViewHierarchy(current)
             if (previous != null && owner != null) {

@@ -218,8 +218,9 @@ class LayoutBackendTest {
                 assertThat(device.lastLayout?.get("reason")).startsWith("rpc_read_failed_")
                 assertThat(lines.first()).startsWith("step=17 layout=1 rpc=failed reason=rpc_read_failed_")
                 assertThat(lines).contains("step=17 layout=1 hdc=ok route=fallback")
-                assertThat(lines.last()).isEqualTo("step=17 input=1 kind=INPUT_TAP receipt=" + if (confirmed) "confirmed" else "unknown")
-                assertThat(lines.joinToString()).doesNotContain("12345")
+                assertThat(lines[lines.lastIndex - 1]).isEqualTo("step=17 input=1 kind=INPUT_TAP receipt=" + if (confirmed) "confirmed" else "unknown")
+                assertThat(lines.last()).matches("step=17 metrics fallbackUs=[0-9]+ inputUs=[0-9]+")
+                assertThat(lines.dropLast(1).joinToString()).doesNotContain("12345")
             } finally {
                 device.disconnect()
                 executor.shutdownNow()

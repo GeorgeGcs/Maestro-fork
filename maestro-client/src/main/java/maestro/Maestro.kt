@@ -26,6 +26,8 @@ import maestro.device.CapturedDeviceArtifact
 import maestro.device.DeviceOrientation
 import maestro.drivers.CdpWebDriver
 import maestro.drivers.HarmonyOSDriver
+import maestro.harmonyos.driver.StepTransport
+import maestro.harmonyos.driver.StepTransport.TargetCheck
 import maestro.harmonyos.layout.ArkWebLoopback
 import maestro.utils.MaestroTimer
 import maestro.utils.ScreenshotUtils
@@ -256,51 +258,54 @@ class Maestro(
             return
         }
 
-        var settleFrom = initialHierarchy
-        val confirmedTarget = if (driver is maestro.drivers.HarmonyOSDriver &&
-            !retryIfNoChange && !waitUntilVisible && !longPress && tapRepeat == null && waitToSettleTimeoutMs == null &&
-            hasHarmonyTargetIdentity(element.treeNode) && harmonyHit(initialHierarchy, element) != null &&
-            driver.hasRecentHierarchy(initialHierarchy)
-        ) {
-            // The selector was just resolved on the device. An adjacent read can be the
-            // *earlier* of the two observations, never the one supplying tap coordinates.
-            val confirmed = previousHierarchy?.let { unchangedHarmonyTarget(element.treeNode, it, initialHierarchy) }
-            if (confirmed != null) {
-                initialHierarchy to confirmed
-            } else {
-                delay(ELEMENT_STABILITY_POLL_INTERVAL_MS)
-                val freshHierarchy = viewHierarchy()
-                settleFrom = freshHierarchy
-                unchangedHarmonyTarget(element.treeNode, initialHierarchy, freshHierarchy)
-                    ?.let { freshHierarchy to it }
-            }
-        } else null
-        val settledHierarchy = if (confirmedTarget == null) waitForAppToSettle(settleFrom, appId, waitToSettleTimeoutMs)
-            else null
+        val (hierarchyBeforeTap, refreshedElement) = StepTransport.measure(StepTransport.Phase.CONFIRM) {
+            var settleFrom = initialHierarchy
+            val confirmedTarget = if (driver is maestro.drivers.HarmonyOSDriver &&
+                !retryIfNoChange && !waitUntilVisible && !longPress && tapRepeat == null && waitToSettleTimeoutMs == null &&
+                hasHarmonyTargetIdentity(element.treeNode) && harmonyHit(initialHierarchy, element) != null &&
+                driver.hasRecentHierarchy(initialHierarchy)
+            ) {
+                // The selector was just resolved on the device. An adjacent read can be the
+                // *earlier* of the two observations, never the one supplying tap coordinates.
+                val confirmed = previousHierarchy?.let { unchangedHarmonyTarget(element.treeNode, it, initialHierarchy) }
+                if (confirmed != null) {
+                    initialHierarchy to confirmed
+                } else {
+                    delay(ELEMENT_STABILITY_POLL_INTERVAL_MS)
+                    val freshHierarchy = viewHierarchy()
+                    settleFrom = freshHierarchy
+                    unchangedHarmonyTarget(element.treeNode, initialHierarchy, freshHierarchy)
+                        ?.let { freshHierarchy to it }
+                }
+            } else null
+            val settledHierarchy = if (confirmedTarget == null) waitForAppToSettle(settleFrom, appId, waitToSettleTimeoutMs)
+                else null
 
-        // Scroll momentum is the one motion that routinely outlives a null settle, so re-stabilise
-        // only after a scroll (MA-4124); otherwise trust the hierarchy we have (MA-4135).
-        val (hierarchyBeforeTap, refreshedElement) = if (confirmedTarget != null) {
-            LOGGER.info(
-                if (recentScroll) "Tap aimed via confirmed HarmonyOS scroll target"
-                else "Tap aimed via confirmed HarmonyOS target"
-            )
-            confirmedTarget
-        } else if (settledHierarchy == null && recentScroll) {
-            LOGGER.info("Tap aimed via stabilised hierarchy (null settle after a scroll)")
-            refreshElementUntilStable(element, initialHierarchy)
-        } else {
-            LOGGER.info(
-                if (settledHierarchy != null) "Tap aimed via settled hierarchy"
-                else "Tap aimed via trusted pre-wait hierarchy (null settle, no recent scroll)"
-            )
-            val hierarchy = settledHierarchy ?: initialHierarchy
-            hierarchy to hierarchy.refreshElement(element.treeNode)?.toUiElementOrNull()
+            // Scroll momentum is the one motion that routinely outlives a null settle, so re-stabilise
+            // only after a scroll (MA-4124); otherwise trust the hierarchy we have (MA-4135).
+            if (confirmedTarget != null) {
+                LOGGER.info(
+                    if (recentScroll) "Tap aimed via confirmed HarmonyOS scroll target"
+                    else "Tap aimed via confirmed HarmonyOS target"
+                )
+                confirmedTarget
+            } else if (settledHierarchy == null && recentScroll) {
+                LOGGER.info("Tap aimed via stabilised hierarchy (null settle after a scroll)")
+                refreshElementUntilStable(element, initialHierarchy)
+            } else {
+                LOGGER.info(
+                    if (settledHierarchy != null) "Tap aimed via settled hierarchy"
+                    else "Tap aimed via trusted pre-wait hierarchy (null settle, no recent scroll)"
+                )
+                val hierarchy = settledHierarchy ?: initialHierarchy
+                hierarchy to hierarchy.refreshElement(element.treeNode)?.toUiElementOrNull()
+            }
         }
 
         val center = (refreshedElement ?: element)
             .bounds
             .center()
+        if (onHarmonySettled != null) StepTransport.active()?.watchFirstLayout()
         val settled = performTap(
             x = center.x,
             y = center.y,
@@ -486,6 +491,9 @@ class Maestro(
         return null
     }
 
+    private suspend fun afterTap(timeout: Int?): ViewHierarchy? =
+        StepTransport.measure(StepTransport.Phase.SETTLE) { waitForAppToSettle(waitToSettleTimeoutMs = timeout) }
+
     private suspend fun hierarchyBasedTap(
         x: Int,
         y: Int,
@@ -501,7 +509,7 @@ class Maestro(
         val retries = getNumberOfRetries(retryIfNoChange)
         repeat(retries) {
             dispatch()
-            val hierarchyAfterTap = waitForAppToSettle(waitToSettleTimeoutMs = waitToSettleTimeoutMs)
+            val hierarchyAfterTap = afterTap(waitToSettleTimeoutMs)
 
             if (hierarchyAfterTap == null || hierarchyBeforeTap != hierarchyAfterTap) {
                 LOGGER.info("Something has changed in the UI judging by view hierarchy. Proceed.")
@@ -527,7 +535,7 @@ class Maestro(
         val retries = getNumberOfRetries(retryIfNoChange)
         repeat(retries) {
             dispatch()
-            val hierarchyAfterTap = waitForAppToSettle(waitToSettleTimeoutMs = waitToSettleTimeoutMs)
+            val hierarchyAfterTap = afterTap(waitToSettleTimeoutMs)
 
             if (hierarchyBeforeTap != hierarchyAfterTap) {
                 LOGGER.info("Something have changed in the UI judging by view hierarchy. Proceed.")
@@ -576,6 +584,21 @@ class Maestro(
         return hierarchy
     }
 
+    /** Observation only. A match never shortens the normal two-sample settlement. */
+    fun compareTapTarget(first: TreeNode, settled: ViewHierarchy, filter: ElementFilter): TargetCheck {
+        val device = driver as? HarmonyOSDriver ?: return TargetCheck.UNKNOWN
+        val early = device.visibleHierarchy(ViewHierarchy(first)) ?: return TargetCheck.UNKNOWN
+        val initial = filter(early.aggregate())
+        if (initial.isEmpty()) return TargetCheck.FIRST_MISSING
+        val target = initial.singleOrNull() ?: return TargetCheck.FIRST_AMBIGUOUS
+        val later = filter(settled.aggregate())
+        if (later.isEmpty()) return TargetCheck.FINAL_MISSING
+        val latest = later.singleOrNull() ?: return TargetCheck.FINAL_AMBIGUOUS
+        if (!hasHarmonyTargetIdentity(target) || !hasHarmonyTargetIdentity(latest)) return TargetCheck.UNKNOWN
+        return if (unchangedHarmonyTarget(target, early, settled)?.treeNode === latest) TargetCheck.SAME
+        else TargetCheck.CHANGED
+    }
+
     suspend fun pressKey(code: KeyCode, waitForAppToSettle: Boolean = true) {
         LOGGER.info("Pressing key $code")
 
@@ -587,7 +610,14 @@ class Maestro(
     }
 
     suspend fun viewHierarchy(excludeKeyboardElements: Boolean = false): ViewHierarchy = runInterruptible(Dispatchers.IO) {
-        ViewHierarchy.from(driver, excludeKeyboardElements)
+        currentHierarchy(excludeKeyboardElements)
+    }
+
+    private fun currentHierarchy(excludeKeyboardElements: Boolean): ViewHierarchy {
+        if (driver is HarmonyOSDriver && !excludeKeyboardElements) {
+            driver.readVisibleLayout()?.let { return it }
+        }
+        return ViewHierarchy.from(driver, excludeKeyboardElements)
     }
 
     suspend fun findElementWithTimeout(
@@ -599,7 +629,7 @@ class Maestro(
 
         val found = MaestroTimer.withTimeoutSuspend(timeoutMs) {
             hierarchy = initialHierarchy ?: runInterruptible(Dispatchers.IO) {
-                ViewHierarchy.from(driver, false)
+                currentHierarchy(false)
             }
             filter(hierarchy.aggregate()).firstOrNull()
         }

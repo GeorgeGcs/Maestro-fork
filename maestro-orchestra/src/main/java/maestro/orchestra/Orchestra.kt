@@ -202,6 +202,7 @@ class Orchestra(
         val hierarchy: ViewHierarchy,
         val context: ExecutionContext,
         val readAt: Long = System.nanoTime(),
+        val firstAfterTap: TreeNode? = null,
     )
 
     private var lookupSample: LookupSample? = null
@@ -753,11 +754,21 @@ class Orchestra(
                 onVisibleAssertion = if (shareHierarchy) { selector, lookupTimeout ->
                     val reusable = beforeCommand == null && selector.usesOnlyHierarchyFilters()
                     val context = executingCommands.last().context
-                    val cached = if (reusable) previous?.takeIf {
-                        matchInHierarchy(selector, it.hierarchy) != null
+                    val cached = if (reusable && previous != null) {
+                        val filter = buildFilter(selector).filterFunc
+                        val hit = StepTransport.measure(StepTransport.Phase.LOOKUP) {
+                            matchInHierarchy(selector, previous.hierarchy, filter) != null
+                        }
+                        if (previous.firstAfterTap != null && (selector.idRegex != null || selector.textRegex != null) &&
+                            selector.copy(idRegex = null, textRegex = null) == ElementSelector()) {
+                            execution?.transport?.compared(
+                                maestro.compareTapTarget(previous.firstAfterTap, previous.hierarchy, filter)
+                            )
+                        }
+                        previous.takeIf { hit }
                     } else null
                     // Retain the original clock across a chain of hits. A miss always polls the device.
-                    lookupSample = cached?.copy(context = context) ?: findElement(
+                    lookupSample = cached?.copy(context = context, firstAfterTap = null) ?: findElement(
                         selector, command.optional, lookupTimeout, captureHierarchyOnFailure = false,
                         retainFullHierarchy = reusable,
                     ).takeIf { reusable }?.let { LookupSample(it.hierarchy, context) }
@@ -1693,7 +1704,8 @@ class Orchestra(
             relativeTapPoint = command.relativePoint?.let { calculateElementRelativePoint(result.element, it) },
             previousHierarchy = prior,
             onHarmonySettled = if (ordinary) { stable ->
-                lookupSample = LookupSample(stable, executingCommands.last().context)
+                val frame = executingCommands.last()
+                lookupSample = LookupSample(stable, frame.context, firstAfterTap = frame.transport?.takeFirstLayout())
             } else null,
         )
 
@@ -1762,6 +1774,16 @@ class Orchestra(
         timeoutMs: Long? = null,
         captureHierarchyOnFailure: Boolean = true,
         retainFullHierarchy: Boolean = false,
+    ): FindElementResult = StepTransport.measure(StepTransport.Phase.LOOKUP) {
+        lookupElement(selector, optional, timeoutMs, captureHierarchyOnFailure, retainFullHierarchy)
+    }
+
+    private suspend fun lookupElement(
+        selector: ElementSelector,
+        optional: Boolean,
+        timeoutMs: Long?,
+        captureHierarchyOnFailure: Boolean,
+        retainFullHierarchy: Boolean,
     ): FindElementResult {
         val timeout =
             timeoutMs ?: adjustedToLatestInteraction(

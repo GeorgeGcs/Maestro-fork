@@ -1,7 +1,10 @@
 package maestro.harmonyos.layout
 
 import com.google.common.truth.Truth.assertThat
+import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.hdc.HdcClient
+import maestro.harmonyos.hdc.HdcException
+import java.time.Duration
 import maestro.harmonyos.hdc.HdcCommandException
 import maestro.harmonyos.hdc.HdcCommandResult
 import maestro.harmonyos.hdc.HdcCommandRunner
@@ -52,6 +55,69 @@ class InlineLayoutTest {
         assertThat(calls[0].last()).contains(remote)
         assertThat(calls[2].last()).contains(remote)
         assertThat(calls.count { "dumpLayout" in it.last() }).isEqualTo(1)
+    }
+
+    @Test
+    fun `only a bounded and successful display query is used alongside one fresh layout`() {
+        val stream = InlineLayout(path, display = true)
+        val display = token.replace("LAYOUT", "DISPLAY")
+        val ok = "screen size\r\n$display 0\r\n" + reply(token)
+        assertThat(stream.command(false).last()).contains("DisplayManagerService")
+        assertThat(InlineLayout(path).command(false).last()).doesNotContain("DisplayManagerService")
+        assertThat(stream.displayDump(ok)?.trim()).isEqualTo("screen size")
+        assertThat(stream.diagnostics(ok)).doesNotContain("screen size")
+        assertThat(stream.diagnostics(ok)).doesNotContain(encoded)
+        assertThat(stream.read(ok, bytes.size)).isEqualTo(bytes)
+        for (bad in listOf(ok + ok, "A".repeat(100_000) + ok, ok.replace("$display 0", "$display 3"), reply(token))) {
+            assertThat(stream.displayDump(bad)).isNull()
+        }
+    }
+
+    @Test
+    fun `verified screenshots require one capture and large files reuse that same capture`() {
+        for (inline in listOf(true, false)) {
+            val calls = mutableListOf<List<String>>()
+            val device = HdcHarmonyOSDevice("USB-TEST", HdcClient("hdc", HdcCommandRunner { cmd, _ ->
+                calls += cmd
+                val script = cmd.last()
+                val marker = Regex("MAESTRO_SCREEN_[0-9a-f-]{36}").find(script)?.value
+                if ("recv" in cmd) Files.write(Path.of(cmd.last()), bytes)
+                val cleanup = Regex("MAESTRO_EXIT_[0-9a-f]{32}=").find(script)?.value
+                HdcCommandResult(0, when {
+                    inline && marker != null -> reply(marker)
+                    cleanup != null -> "${cleanup}0\n"
+                    else -> ""
+                }, "")
+            }))
+            assertThat(device.captureScreen(Duration.ofSeconds(2), null, true)).isEqualTo(bytes)
+            assertThat(calls.count { "screenCap" in it.last() }).isEqualTo(1)
+            assertThat(calls).hasSize(if (inline) 1 else 3)
+            if (!inline) {
+                val remote = calls[1][5]
+                assertThat(calls[0].last()).contains(remote)
+                assertThat(calls[2].last()).contains(remote)
+            }
+        }
+    }
+
+    @Test
+    fun `corrupt or interrupted screenshots cannot leak or fall back to a different image`() {
+        for (status in listOf(0, 123)) {
+            val calls = mutableListOf<String>()
+            val device = HdcHarmonyOSDevice("USB-TEST", HdcClient("hdc", HdcCommandRunner { cmd, _ ->
+                calls += cmd.last()
+                val marker = Regex("MAESTRO_SCREEN_[0-9a-f-]{36}").find(cmd.last())?.value
+                val cleanup = Regex("MAESTRO_EXIT_[0-9a-f]{32}=").find(cmd.last())?.value
+                if (marker == null) HdcCommandResult(0, "${cleanup}0\n", "")
+                else HdcCommandResult(status, reply(marker).substringBefore(" done"), if (status == 0) "" else encoded)
+            }))
+            val error = assertThrows(HdcException::class.java) {
+                device.captureScreen(Duration.ofSeconds(2), null, true)
+            }
+            assertThat(error.message).doesNotContain(encoded)
+            assertThat(calls).hasSize(2)
+            assertThat(calls.last()).contains("'rm'")
+        }
     }
 
     @Test

@@ -45,7 +45,7 @@ class HierarchyReader(
     fun read(): TreeNode = read(hdc.canStreamLayout())
 
     @Synchronized
-    internal fun read(inline: Boolean): TreeNode {
+    internal fun read(inline: Boolean, onDisplay: ((String) -> Unit)? = null): TreeNode {
         inlineTransfer = false
         if (Thread.currentThread().isInterrupted) {
             throw InterruptedException("Hierarchy read interrupted before creating temporary files")
@@ -60,7 +60,7 @@ class HierarchyReader(
         var localDirectory: Path? = null
         var localFile: Path? = null
         val remotePath = hdc.allocateTemporaryFile("layout", "json")
-        val stream = if (inline) InlineLayout(remotePath) else null
+        val stream = if (inline) InlineLayout(remotePath, onDisplay != null) else null
         var dumpAttempted = false
         var failure: Throwable? = null
         try {
@@ -84,6 +84,7 @@ class HierarchyReader(
                 throw HierarchyReadException("UITest failed to create the requested layout")
             }
             checkInterrupted()
+            if (onDisplay != null) stream?.displayDump(result.stdout)?.let(onDisplay)
             val bytes = stream?.read(result.stdout, maxLayoutBytes)
             val json = if (bytes != null) {
                 dumpAttempted = false // Both the device cleanup marker and the outer command receipt were checked.
