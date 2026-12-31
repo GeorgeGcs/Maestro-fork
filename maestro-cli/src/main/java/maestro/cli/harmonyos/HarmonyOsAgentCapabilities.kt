@@ -317,6 +317,10 @@ internal class HarmonyOsAgentCapabilities(
                 }
             }
             return linkedMapOf("commands" to declarations, "pressKeys" to keys,
+                "permission" to mapOf(
+                    "namePattern" to HarmonyOSCommandInputs.permissionName.pattern,
+                    "values" to HarmonyOSCommandInputs.permissionValues,
+                ),
                 "recorder" to commands.filter { it.recorder }.map { it.name })
         }
     }

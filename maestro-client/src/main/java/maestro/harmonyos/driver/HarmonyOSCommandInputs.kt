@@ -60,12 +60,14 @@ object HarmonyOSCommandInputs {
         else -> unsupported("pressKey ${code.description}")
     }
 
+    val permissionName = Regex("ohos[.]permission[.][A-Z][A-Z0-9_]*")
+    val permissionValues: List<String> = java.util.List.of("allow", "deny")
+
     @JvmSynthetic
     fun permission(permissions: Map<String, String>): Map.Entry<String, String> {
         val permission = permissions.entries.singleOrNull()
             ?: unsupported("changing multiple permissions at once")
-        if (!permission.key.matches(Regex("ohos\\.permission\\.[A-Z][A-Z0-9_]*")) ||
-            permission.value !in setOf("allow", "deny")) {
+        if (!permission.key.matches(permissionName) || permission.value !in permissionValues) {
             unsupported("permissions other than an explicit HarmonyOS permission with allow or deny")
         }
         return permission

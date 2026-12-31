@@ -130,6 +130,10 @@ class HarmonyOsFlowCheckTest {
         assertThat(catalog["commands"].fieldNames().asSequence().toSet()).containsExactlyElementsIn(names)
         assertThat(catalog["commands"]["runFlow"].asText()).isEqualTo("orchestrated")
         assertThat(catalog["commands"]["setPermissions"].asText()).isEqualTo("experimental")
+        assertThat(catalog["permission"]["values"].map { it.asText() }).containsExactly("allow", "deny")
+        val namesOfPermissions = Regex(catalog["permission"]["namePattern"].asText())
+        assertThat(namesOfPermissions.matches("ohos.permission.CAMERA")).isTrue()
+        assertThat(namesOfPermissions.matches("ohos.permission.any")).isFalse()
         assertThat(catalog["commands"]["assertWithAI"].asText()).isEqualTo("external")
         assertThat(catalog["pressKeys"].map { it.asText() }).containsExactly("Back", "Home", "Enter", "Backspace",
             "Tab", "Escape", "Volume Up", "Volume Down", "Power")
