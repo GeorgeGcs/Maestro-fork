@@ -1,0 +1,16 @@
+appId: ${APP_ID}
+---
+- doubleTapOn:
+    id: open-form
+    retryTapIfNoChange: false
+- assertVisible:
+    id: name-input
+- doubleTapOn:
+    id: name-input
+    delay: 0
+    retryTapIfNoChange: false
+- tapOn:
+    id: name-input
+    repeat: 2
+    retryTapIfNoChange: false
+- assertVisible: 提交

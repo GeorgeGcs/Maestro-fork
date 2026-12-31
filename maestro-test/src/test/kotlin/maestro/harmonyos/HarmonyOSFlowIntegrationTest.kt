@@ -69,6 +69,17 @@ class HarmonyOSFlowIntegrationTest {
     }
 
     @Test
+    fun `YAML keeps a native double tap distinct from two explicit repeated clicks`() {
+        withFlow("gesture-dispatch.yaml") { flow ->
+            assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
+            assertThat(flow.device.doubleTapPoints).hasSize(1)
+            assertThat(flow.device.tapCount).isEqualTo(4)
+            assertThat(flow.device.state).isEqualTo(SimulatedHarmonyOSDevice.State.FORM)
+            assertThat(flow.device.remoteFiles).isEmpty()
+        }
+    }
+
+    @Test
     fun `positive assertions with a parent reuse the original full layout`() {
         withFlow("scoped-assertions.yaml") { flow ->
             val before = flow.device.layoutCount
@@ -381,7 +392,7 @@ class HarmonyOSFlowIntegrationTest {
         val RESOURCES = listOf(
             "flow.yaml", "enter-name.yaml", "assertion-failure.yaml", "remote-failure.yaml", "unsupported.yaml",
             "scroll-flow.yaml", "enter-scroll-name.yaml", "scroll-not-found.yaml", "sequential-flows.yaml",
-            "scoped-assertions.yaml", "adjacent-target.yaml",
+            "scoped-assertions.yaml", "adjacent-target.yaml", "gesture-dispatch.yaml",
             "css-assertions.yaml",
         )
     }

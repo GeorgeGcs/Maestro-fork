@@ -33,6 +33,7 @@ internal class SimulatedHarmonyOSDevice(
         private set
     val inputValues = mutableListOf<String>()
     val inputTargets = mutableListOf<String>()
+    val doubleTapPoints = mutableListOf<Point>()
     val tapPoints = mutableListOf<Point>()
     val swipes = mutableListOf<Swipe>()
     val observedScrollPositions = mutableSetOf<Int>()
@@ -134,6 +135,14 @@ internal class SimulatedHarmonyOSDevice(
             check(arguments.size == 4)
             remoteFiles[arguments[3]] = screenshot()
             hostSuccess("Screen capture saved\n")
+        }
+        arguments.take(3) == listOf("uitest", "uiInput", "doubleClick") -> {
+            check(arguments.size == 5 && state == State.HOME)
+            val point = Point(arguments[3].toInt(), arguments[4].toInt())
+            check(point.x in 40..359 && point.y in 120..199)
+            doubleTapPoints += point
+            state = State.FORM
+            hostSuccess("No Error")
         }
         arguments.take(3) == listOf("uitest", "uiInput", "click") -> {
             check(arguments.size == 5)
