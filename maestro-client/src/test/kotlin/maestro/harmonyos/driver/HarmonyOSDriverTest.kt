@@ -424,6 +424,64 @@ class HarmonyOSDriverTest {
     }
 
     @Test
+    fun `a timed out probe cannot suppress a later confirmed negative focus check`() {
+        val device = Device()
+        var negativesAfterTimeout = 0
+        device.focused = {
+            when {
+                device.focusSamples == 2 -> throw HdcTimeoutException(device.focusBudgets.last())
+                device.commands.size > 1 -> true
+                else -> {
+                    if (device.focusSamples > 2) negativesAfterTimeout++
+                    false
+                }
+            }
+        }
+        val wait = Duration.ofMillis(900)
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+            abilityName = "TestAbility", commandTimeout = wait, pollInterval = Duration.ofMillis(5),
+        ))
+        driver.open()
+        driver.launchApp("org.example.demo", emptyMap())
+        val start = listOf("aa", "start", "-b", "org.example.demo", "-a", "TestAbility")
+        assertThat(device.commands).containsExactly(start, start).inOrder()
+        assertThat(negativesAfterTimeout).isAtLeast(1)
+        // The midpoint is an activation checkpoint, not a deadline for an HDC subprocess.
+        assertThat(device.focusBudgets.first()).isGreaterThan(wait.dividedBy(2))
+        assertThat(device.focusBudgets.all { it <= wait }).isTrue()
+    }
+
+    @Test
+    fun `a pre-timeout negative cannot authorize reactivation when subsequent checks fail`() {
+        val device = Device()
+        device.focused = {
+            if (device.focusSamples == 1) false else throw HdcTimeoutException(device.focusBudgets.last())
+        }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+            abilityName = "TestAbility", commandTimeout = Duration.ofMillis(220), pollInterval = Duration.ofMillis(5),
+        ))
+        driver.open()
+        val error = assertThrows(HarmonyOSCommandException::class.java) { driver.launchApp("org.example.demo", emptyMap()) }
+        assertThat(error).hasMessageThat().contains("observed=1, timeouts=")
+        assertThat(error).hasMessageThat().contains("reactivated=false")
+        assertThat(device.commands).hasSize(1)
+    }
+
+    @Test
+    fun `a permanently backgrounded app can be reactivated only once and still fails`() {
+        val device = Device()
+        device.focused = { false }
+        val driver = HarmonyOSDriver(device, HarmonyOSDriverConfig(
+            abilityName = "TestAbility", commandTimeout = Duration.ofMillis(400), pollInterval = Duration.ofMillis(5),
+        ))
+        driver.open()
+        val error = assertThrows(HarmonyOSCommandException::class.java) { driver.launchApp("org.example.demo", emptyMap()) }
+        assertThat(error).hasMessageThat().contains("reactivated=true")
+        val start = listOf("aa", "start", "-b", "org.example.demo", "-a", "TestAbility")
+        assertThat(device.commands).containsExactly(start, start).inOrder()
+    }
+
+    @Test
     fun `unobserved foreground never replays a launch or proves success`() {
         val device = Device()
         device.focused = { throw HdcTimeoutException(device.focusBudgets.last()) }
