@@ -36,8 +36,8 @@ import javax.imageio.ImageIO
  * happens. Under [captureFullArtifacts] (worker, not the CLI) every step gets a
  * pre-command screenshot plus a full-run recording; failed/warned steps overwrite
  * theirs with an at-outcome frame paired with a view hierarchy (so the two match).
- * With the flag off, only failed/warned steps capture that pair. The ~1s hierarchy
- * round-trip is why only they ever pay for it.
+ * Interactive runs also capture both frames. Only an explicit [stepTrace] adds
+ * before/after layout queries to successful visible leaves.
  *
  * Each per-step shot is the screen *before* that step, so step N+1's is also step N's
  * end state; a single flow-end shot (`screenshots/final.png`, flow-level) closes the
@@ -55,6 +55,7 @@ internal class ArtifactsGenerator(
     private val captureFullArtifacts: Boolean = false,
     private val onStepScreenshotCaptured: (sequenceNumber: Int, relativePath: String) -> Unit = { _, _ -> },
     private val captureStepEvidence: Boolean = false,
+    private val stepTrace: StepTraceCapture? = null,
 ) : OrchestraListener {
 
     val debugOutput = FlowDebugOutput()
@@ -87,6 +88,7 @@ internal class ArtifactsGenerator(
      * command, so a single reference (no stack) is enough to attribute them.
      */
     private var currentCommandMetadata: CommandDebugMetadata? = null
+    private val tracedSteps = mutableSetOf<Int>()
 
     override fun onFlowStart() {
         if (artifactsDir == null) return
@@ -117,8 +119,11 @@ internal class ArtifactsGenerator(
         currentCommandMetadata = metadata
 
         // Pre-command shot: the screen the step is about to act on.
-        if (captureStepEvidence && StepArtifactNaming.capturesHierarchy(cmd)) {
-            captureSupplementalScreenshot(metadata, "before", suffix = "-before")
+        if (stepTrace != null && artifactsDir != null && StepArtifactNaming.capturesHierarchy(cmd) && stepTrace.begin()) {
+            tracedSteps.add(sequenceNumber)
+            captureSupplemental(metadata, "before", stepTrace)
+        } else if (captureStepEvidence && StepArtifactNaming.capturesHierarchy(cmd)) {
+            captureSupplemental(metadata, "before")
         } else if (captureFullArtifacts && StepArtifactNaming.capturesScreenshot(cmd)) {
             captureStepScreenshot(metadata)
         }
@@ -209,13 +214,15 @@ internal class ArtifactsGenerator(
                 debugOutput.exception = outcome.error
             }
         }
+        val traced = tracedSteps.remove(metadata.sequenceNumber)
         if (artifactsDir == null || outcome is CommandOutcome.Skipped) return
-        if (captureStepEvidence && StepArtifactNaming.capturesHierarchy(cmd)) {
+        if (traced || (captureStepEvidence && StepArtifactNaming.capturesHierarchy(cmd))) {
             if (outcome is CommandOutcome.Failed || outcome is CommandOutcome.Warned) {
-                captureStepHierarchy(metadata)
-                captureStepScreenshotFile(metadata, if (outcome is CommandOutcome.Failed) "failure" else "after")
+                val phase = if (outcome is CommandOutcome.Failed) "failure" else "after"
+                captureStepHierarchy(metadata, phase)
+                captureStepScreenshotFile(metadata, phase)
             } else {
-                captureSupplementalScreenshot(metadata, "after")
+                captureSupplemental(metadata, "after", if (traced) stepTrace else null)
             }
             return
         }
@@ -340,7 +347,7 @@ internal class ArtifactsGenerator(
         }
     }
 
-    private fun captureStepHierarchy(metadata: CommandDebugMetadata) {
+    private fun captureStepHierarchy(metadata: CommandDebugMetadata, phase: String? = null) {
         val collector = collector ?: return
         try {
             val tree = runBlocking { maestro.viewHierarchy() }.root
@@ -348,6 +355,7 @@ internal class ArtifactsGenerator(
                 ArtifactKind.SCREEN_HIERARCHY,
                 ArtifactFormat.JSON,
                 "${BundleLayout.SCREEN_HIERARCHY_DIR}/${StepArtifactNaming.stem(metadata.sequenceNumber, metadata.command)}.json",
+                metadata = if (phase == null) emptyMap() else mapOf("phase" to phase),
                 sequenceNumber = metadata.sequenceNumber,
             )
             TestOutputWriter.bundleWriter.writeValue(destFile, tree)
@@ -361,10 +369,21 @@ internal class ArtifactsGenerator(
         onStepScreenshotCaptured(metadata.sequenceNumber, relativePath)
     }
 
-    private fun captureSupplementalScreenshot(metadata: CommandDebugMetadata, phase: String, suffix: String = "") {
+    private fun captureSupplemental(metadata: CommandDebugMetadata, phase: String, trace: StepTraceCapture? = null) {
         val started = System.nanoTime()
         try {
-            captureStepScreenshotFile(metadata, phase, suffix)
+            if (trace != null) {
+                try {
+                    collector?.let { trace.write(it, metadata, phase) { runBlocking { maestro.viewHierarchy() }.root } }
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                } catch (e: Exception) {
+                    logger.warn("No $phase hierarchy for trace step ${metadata.sequenceNumber}", e)
+                }
+                if (trace.stopped()) return
+            }
+            captureStepScreenshotFile(metadata, phase, if (phase == "before") "-before" else "")
         } finally {
             supplementalScreenshotNanos += System.nanoTime() - started
         }

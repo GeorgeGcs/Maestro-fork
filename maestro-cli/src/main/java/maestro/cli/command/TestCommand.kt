@@ -202,6 +202,11 @@ class TestCommand : Callable<Int> {
     @Option(names = ["--harmonyos-attempt-no"])
     private var harmonyOsAttemptNo: Int = 1
 
+    @Option(names = ["--harmonyos-step-trace"], description = [
+        "Save extra before/after screenshots and UI trees for up to 100 visible steps. May capture sensitive data. Requires --harmonyos-agent-output.",
+    ])
+    private var harmonyOsStepTrace: Boolean = false
+
     @Option(names = ["--harmonyos-debug-port"], hidden = true)
     private var harmonyOsDebugPort: Int? = null
 
@@ -299,6 +304,12 @@ class TestCommand : Callable<Int> {
     }
   
     override fun call(): Int {
+        @Suppress("DEPRECATION")
+        if (harmonyOsStepTrace && (!isHarmonyOs() || harmonyOsAgentOutput == null || continuous || analyze ||
+                changedSince != null || shardHistory != null || shardAffinity != null || shardOutput != null ||
+                shardSplit != null || shardAll != null || legacyShardCount != null)) {
+            throw CliError("--harmonyos-step-trace requires a finite, unsharded HarmonyOS test with --harmonyos-agent-output.")
+        }
         if (harmonyOsDebugPort != null && (!isHarmonyOs() || harmonyOsAgentOutput == null ||
                 System.getenv("MAESTRO_HARMONYOS_INTERACTIVE") != "1" || continuous || analyze ||
                 flowFiles.size != 1 || !flowFiles.first().isFile)) {
@@ -369,7 +380,7 @@ class TestCommand : Callable<Int> {
                 "ability" to System.getenv("MAESTRO_HARMONYOS_ABILITY"), "module" to System.getenv("MAESTRO_HARMONYOS_MODULE"),
                 "includeTags" to includeTags, "excludeTags" to excludeTags, "continuous" to continuous,
                 "shardSplit" to shardSplit, "shardAll" to shardAll, "analyze" to analyze,
-                "format" to format.name),
+                "format" to format.name).let { if (harmonyOsStepTrace) it + ("stepTrace" to true) else it },
         )
         val report = harmonyOsAgentReport!!
         if (System.getenv("MAESTRO_HARMONYOS_INTERACTIVE") == "1") {

@@ -164,6 +164,90 @@ class ArtifactsGeneratorTest {
     }
 
     @Test
+    fun `step trace keeps the four artifacts for each occurrence including the failing retry`() {
+        val maestro = mockMaestro()
+        val gen = ArtifactsGenerator(tempDir, maestro, captureStepEvidence = true, stepTrace = StepTraceCapture())
+        val reused = MaestroCommand(scrollCommand = ScrollCommand())
+        gen.onFlowStart()
+        listOf(CommandOutcome.Failed(RuntimeException("first try")), CommandOutcome.Completed).forEachIndexed { n, outcome ->
+            gen.onCommandStart(reused, n)
+            gen.onCommandFinished(reused, outcome, 0L, 1L)
+        }
+        gen.onFlowEnd()
+        coVerify(exactly = 4) { maestro.viewHierarchy(any()) }
+        val rows = gen.debugOutput.executedSteps
+        assertThat(rows).hasSize(2)
+        for ((n, step) in rows.withIndex()) {
+            val stem = "step-00${n + 1}-scroll"
+            val phase = if (n == 0) "failure" else "after"
+            assertThat(step.artifacts).containsExactly(
+                CommandArtifact(ArtifactKind.SCREENSHOT, "screenshots/$stem-before.png", "before"),
+                CommandArtifact(ArtifactKind.SCREENSHOT, "screenshots/$stem.png", phase),
+                CommandArtifact(ArtifactKind.SCREEN_HIERARCHY, "screen-hierarchy/$stem-before.json", "before"),
+                CommandArtifact(ArtifactKind.SCREEN_HIERARCHY, "screen-hierarchy/$stem.json", phase),
+            )
+            assertThat(Files.readString(tempDir.resolve("screen-hierarchy/$stem-before.json"))).contains("root")
+        }
+    }
+
+    @Test
+    fun `normal interactive runs and the step after the cap never request a successful hierarchy`() {
+        val maestro = mockMaestro()
+        val trace = StepTraceCapture(1, 1024) { false }
+        val cmd = MaestroCommand(scrollCommand = ScrollCommand())
+        for (n in 0..2) {
+            val gen = ArtifactsGenerator(tempDir.resolve("flow-$n"), maestro, captureStepEvidence = true,
+                stepTrace = if (n > 0) trace else null)
+            gen.onFlowStart()
+            gen.onCommandStart(cmd, 0)
+            gen.onCommandFinished(cmd, CommandOutcome.Completed, 0L, 1L)
+            gen.onFlowEnd()
+            val step = gen.debugOutput.executedSteps.single()
+            assertThat(step.artifacts.count { it.type == ArtifactKind.SCREENSHOT }).isEqualTo(2)
+            assertThat(step.artifacts.count { it.type == ArtifactKind.SCREEN_HIERARCHY }).isEqualTo(if (n == 1) 2 else 0)
+        }
+        coVerify(exactly = 2) { maestro.viewHierarchy(any()) }
+    }
+
+    @Test
+    fun `trace omits partial files and never substitutes a previous tree or drops failure evidence`() {
+        val maestro = mockMaestro()
+        val gen = ArtifactsGenerator(tempDir, maestro, stepTrace = StepTraceCapture(2, 3) { false })
+        val cmd = MaestroCommand(scrollCommand = ScrollCommand())
+        gen.onFlowStart()
+        gen.onCommandStart(cmd, 0)
+        gen.onCommandFinished(cmd, CommandOutcome.Completed, 0L, 1L)
+        gen.onCommandStart(cmd, 1)
+        gen.onCommandFinished(cmd, CommandOutcome.Failed(RuntimeException("boom")), 0L, 1L)
+        gen.onFlowEnd()
+        coVerify(exactly = 2) { maestro.viewHierarchy(any()) }
+        assertThat(tempDir.resolve("screen-hierarchy/step-001-scroll-before.json").exists()).isFalse()
+        assertThat(tempDir.resolve("screen-hierarchy/step-001-scroll.json").exists()).isFalse()
+        assertThat(tempDir.resolve("screen-hierarchy/step-002-scroll.json").exists()).isTrue()
+        assertThat(gen.debugOutput.executedSteps.first().artifacts.map { it.phase }).containsExactly("before", "after")
+    }
+
+    @Test
+    fun `trace skips extra device reads after a stop and does not replace a frame on a JSON collision`() {
+        val maestro = mockMaestro()
+        var cancelled = false
+        val gen = ArtifactsGenerator(tempDir, maestro, stepTrace = StepTraceCapture { cancelled })
+        val cmd = MaestroCommand(scrollCommand = ScrollCommand())
+        gen.onFlowStart()
+        val tree = tempDir.resolve("screen-hierarchy/step-001-scroll-before.json")
+        Files.createDirectories(tree.parent)
+        Files.writeString(tree, "existing")
+        gen.onCommandStart(cmd, 0)
+        cancelled = true
+        gen.onCommandFinished(cmd, CommandOutcome.Completed, 0L, 1L)
+        gen.onFlowEnd()
+        assertThat(Files.readString(tree)).isEqualTo("existing")
+        assertThat(gen.debugOutput.executedSteps.single().artifacts).containsExactly(
+            CommandArtifact(ArtifactKind.SCREENSHOT, "screenshots/step-001-scroll-before.png", "before"))
+        coVerify(exactly = 1) { maestro.viewHierarchy(any()) }
+    }
+
+    @Test
     fun `screenshot failure does not block hierarchy capture`() {
         // Screenshot throws; hierarchy file still lands.
         val maestro: Maestro = mockk(relaxed = true) {

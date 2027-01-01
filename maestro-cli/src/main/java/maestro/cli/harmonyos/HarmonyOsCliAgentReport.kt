@@ -14,6 +14,7 @@ import maestro.orchestra.debug.ExecutionTraceArtifacts
 import maestro.orchestra.debug.ExecutionTraceEnd
 import maestro.orchestra.debug.RetryExecutionEvent
 import maestro.orchestra.debug.OrchestraListener
+import maestro.orchestra.debug.StepTraceCapture
 import maestro.orchestra.yaml.YamlCommandReader
 import java.io.File
 import java.nio.file.Files
@@ -41,6 +42,8 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
     private var closedSession: UUID? = null
     internal var interactive: HarmonyOsInteractiveRun? = null
     internal var debugger: HarmonyOsFlowDebug? = null
+    internal var stepTrace: StepTraceCapture? = null
+        private set
 
     internal fun checkStop() {
         if (interactive?.shouldStop() == true) attempt.requestCancel()
@@ -314,7 +317,7 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
                                 else -> "after"
                             }
                             attempt.recordFile(id, kind, path, phase, capturedAt)
-                            captured.getOrPut(id) { mutableSetOf() } += kind
+                            if (phase != "before") captured.getOrPut(id) { mutableSetOf() } += kind
                         }
                     }
                 }
@@ -382,7 +385,7 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
                                     else -> "after"
                                 }
                                 attempt.recordFile(id, kind, path, phase, time)
-                                captured.getOrPut(id) { mutableSetOf() } += kind
+                                if (phase != "before") captured.getOrPut(id) { mutableSetOf() } += kind
                             }
                         }
                     }
@@ -485,6 +488,9 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
                 null, deviceId ?: "unselected", "flow", mapper.valueToTree(mapOf("sources" to sources, "configuration" to configuration)),
             )
             val report = HarmonyOsCliAgentReport(attempt, sourceHashes)
+            if (configuration["stepTrace"] == true) {
+                report.stepTrace = StepTraceCapture { attempt.isCancellationRequested || report.interactive?.shouldStop() == true }
+            }
             try {
                 if (flows.size == 1 && flows.first().isFile) attempt.setFlow(flows.first().toPath())
             } catch (error: Throwable) {

@@ -71,8 +71,13 @@ internal class ArtifactCollector(artifactsDir: Path) {
     }
 
     /** Unlike allocate(), a collision must never associate someone else's PNG with this assertion. */
-    fun publishComparison(png: Path, name: String, sequenceNumber: Int): File {
-        val kind = ArtifactKind.SCREENSHOT_DIFF
+    fun publishComparison(png: Path, name: String, sequenceNumber: Int): File =
+        publishStepArtifact(ArtifactKind.SCREENSHOT_DIFF, png, name, sequenceNumber, "failure")
+
+    fun publishHierarchy(json: Path, name: String, sequenceNumber: Int, phase: String): File =
+        publishStepArtifact(ArtifactKind.SCREEN_HIERARCHY, json, name, sequenceNumber, phase)
+
+    private fun publishStepArtifact(kind: ArtifactKind, source: Path, name: String, sequenceNumber: Int, phase: String): File {
         val collection = collectionKinds.getValue(kind)
         val folder = artifactsDir.resolve(collection.dir)
         val relative = confinedTo(artifactsDir, "${collection.dir}/$name")
@@ -80,12 +85,12 @@ internal class ArtifactCollector(artifactsDir: Path) {
         require(target.parent == folder)
         Files.createDirectories(folder)
         check(Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS) && folder.toRealPath() == folder) {
-            "Invalid screenshot comparison folder"
+            "Invalid artifact folder"
         }
         // Files.copy without REPLACE_EXISTING fails if a competing writer has already claimed this name.
-        Files.copy(png, target)
-        check(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(png, target) == -1L)
-        records += Record(kind, collection.format, relative, mapOf("phase" to "failure"), sequenceNumber)
+        Files.copy(source, target)
+        check(Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(source, target) == -1L)
+        records += Record(kind, collection.format, relative, mapOf("phase" to phase), sequenceNumber)
         return target.toFile()
     }
 

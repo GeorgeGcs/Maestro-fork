@@ -585,6 +585,20 @@ class HarmonyOsFlowCheckTest {
         check(suite, "passed")
     }
 
+    @Test fun `step trace needs an agent evidence root and rejects sharding before device selection`() {
+        val yaml = flow("- back")
+        mockkObject(HarmonyOsSessionSupport) {
+            every { HarmonyOsSessionSupport.selectDevice(any(), any()) } throws AssertionError("Unexpected HDC selection")
+            for (extra in listOf(emptyArray(), arrayOf("--harmonyos-agent-output", root.resolve("agent").toString(), "--shard-split", "1"))) {
+                val rc = CommandLine(App()).execute("--platform", "harmonyos", "test", "--harmonyos-step-trace",
+                    *extra, "--", yaml.toString())
+                assertThat(rc).isNotEqualTo(0)
+            }
+            verify(exactly = 0) { HarmonyOsSessionSupport.selectDevice(any(), any()) }
+            assertThat(Files.exists(root.resolve("agent"))).isFalse()
+        }
+    }
+
     @Test fun `web targets are detected from url on selected entries before any device selection`() {
         val scope = FileAccessScope.under(root)
         val file = write("web.yaml", "url: about:blank\ntags: [web]\n---\n- tapOn: Submit\n")

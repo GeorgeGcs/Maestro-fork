@@ -202,6 +202,7 @@ class TestSuiteInteractor(
                     artifactsDir = flowDir,
                     captureFullArtifacts = captureFullArtifacts,
                     captureStepEvidence = agentReport?.interactive != null,
+                    stepTrace = agentReport?.stepTrace,
                     listeners = listOfNotNull(CliConsoleListener(shardPrefix), agentObserver),
                     beforeCommand = agentObserver?.debugHook,
                     onCommandStart = { index, command -> agentObserver?.starting(command, index) },
