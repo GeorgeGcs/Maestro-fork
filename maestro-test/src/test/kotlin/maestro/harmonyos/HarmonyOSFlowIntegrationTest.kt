@@ -322,11 +322,44 @@ class HarmonyOSFlowIntegrationTest {
         }
     }
 
+    @Test
+    fun `only an isolated plain positive ID can avoid loading a full hierarchy`() {
+        for ((file, debug, hit) in listOf(
+            Triple("positive-id.yaml", false, true), Triple("positive-id.yaml", false, false),
+            Triple("positive-id.yaml", true, true), Triple("other-lookups.yaml", false, true),
+            Triple("adjacent-target.yaml", false, true),
+        )) {
+            val ids = mutableListOf<String>()
+            withFlow(file, debug = debug, pointQuery = true, deviceBackend = { base ->
+                object : HarmonyOSDevice by identified(base) {
+                    override fun displaySize(timeout: Duration) = 400 to 800
+                    override fun confirmsVisibleId(id: String, width: Int, height: Int, timeout: Duration,
+                        mode: maestro.harmonyos.driver.HarmonyOSIdQuery): Boolean {
+                        ids.add(id)
+                        check(width == 400 && height == 800 && timeout.toMillis() in 1..1000)
+                        return hit
+                    }
+                }
+            }) { flow ->
+                val before = flow.device.layoutCount
+                assertThat(runBlocking { flow.orchestra.runFlow(flow.commands) }.success).isTrue()
+                if (file == "positive-id.yaml" && !debug) {
+                    assertThat(ids).containsExactly("open-form")
+                    assertThat(flow.device.layoutCount - before).isEqualTo(if (hit) 0 else 1)
+                } else {
+                    assertThat(ids).isEmpty()
+                    assertThat(flow.device.layoutCount).isGreaterThan(before)
+                }
+            }
+        }
+    }
+
     private fun withFlow(
         filename: String,
         device: SimulatedHarmonyOSDevice = SimulatedHarmonyOSDevice(),
         deviceBackend: (HarmonyOSDevice) -> HarmonyOSDevice = { it },
         debug: Boolean = false,
+        pointQuery: Boolean = false,
         block: (FlowFixture) -> Unit,
     ) {
         TempFileHandler().use { temporary ->
@@ -350,6 +383,7 @@ class HarmonyOSFlowIntegrationTest {
                     commandTimeout = Duration.ofSeconds(2),
                     settleTimeout = Duration.ofMillis(250),
                     pollInterval = Duration.ofMillis(1),
+                    idQuery = if (pointQuery) maestro.harmonyos.driver.HarmonyOSIdQuery.ALWAYS else maestro.harmonyos.driver.HarmonyOSIdQuery.OFF,
                 ),
             )
             driver.open()
@@ -367,7 +401,7 @@ class HarmonyOSFlowIntegrationTest {
                     listeners = listOf(recorder),
                     maestro = maestro,
                     artifactsDir = artifacts,
-                    lookupTimeoutMs = 0L,
+                    lookupTimeoutMs = if (pointQuery) 3000L else 0L,
                     optionalLookupTimeoutMs = 0L,
                     scope = scope,
                     beforeCommand = if (debug) { _, _ -> } else null,
@@ -393,7 +427,7 @@ class HarmonyOSFlowIntegrationTest {
             "flow.yaml", "enter-name.yaml", "assertion-failure.yaml", "remote-failure.yaml", "unsupported.yaml",
             "scroll-flow.yaml", "enter-scroll-name.yaml", "scroll-not-found.yaml", "sequential-flows.yaml",
             "scoped-assertions.yaml", "adjacent-target.yaml", "gesture-dispatch.yaml",
-            "css-assertions.yaml",
+            "css-assertions.yaml", "positive-id.yaml", "other-lookups.yaml",
         )
     }
 }

@@ -70,9 +70,14 @@ class TestSuiteInteractor(
         var passed = true
         val aiOutputs = mutableListOf<FlowAIOutput>()
 
+        // Preserve the first transport failure. An unconfirmed HarmonyOS command forbids a
+        // second dispatch; report untouched entries as not-run instead of failing each with
+        // the previous Flow's error. Ordinary assertion failures still use the suite policy.
+        fun commandBlocked() = (maestro.driver as? maestro.drivers.HarmonyOSDriver)?.commandCompletionUnconfirmed == true
         // first run sequence of flows if present
         val flowSequence = executionPlan.sequence
         for (flow in flowSequence.flows) {
+            if (commandBlocked()) { passed = false; break }
             val flowFile = flow.toFile()
             val updatedEnv = env
                 .withInjectedShellEnvVars()
@@ -92,7 +97,8 @@ class TestSuiteInteractor(
         }
 
         // proceed to run all other Flows
-        executionPlan.flowsToRun.forEach { flow ->
+        for (flow in executionPlan.flowsToRun) {
+            if (commandBlocked()) { passed = false; break }
             val flowFile = flow.toFile()
             val updatedEnv = env
                 .withInjectedShellEnvVars()

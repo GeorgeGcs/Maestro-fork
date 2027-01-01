@@ -273,7 +273,10 @@ class Maestro(
                 if (confirmed != null) {
                     initialHierarchy to confirmed
                 } else {
-                    delay(ELEMENT_STABILITY_POLL_INTERVAL_MS)
+                    val delayMs = if (onHarmonySettled != null && !recentScroll && cssSelector == null)
+                        driver.confirmationDelayMs(ELEMENT_STABILITY_POLL_INTERVAL_MS, initialHierarchy)
+                    else ELEMENT_STABILITY_POLL_INTERVAL_MS
+                    delay(delayMs)
                     val freshHierarchy = viewHierarchy()
                     settleFrom = freshHierarchy
                     unchangedHarmonyTarget(element.treeNode, initialHierarchy, freshHierarchy)

@@ -47,6 +47,7 @@ class StepTransport(private val sequence: Int) {
     // One adjacent assertion can compare the first post-input sample to the settled one.
     // The original TreeNode is never serialized or substituted for an actual selector query.
     @Synchronized fun watchFirstLayout() { watching = true }
+    @Synchronized internal fun watchingTap(): Boolean = watching
     @Synchronized internal fun sampled(root: TreeNode) {
         if (watching) {
             firstLayout = root

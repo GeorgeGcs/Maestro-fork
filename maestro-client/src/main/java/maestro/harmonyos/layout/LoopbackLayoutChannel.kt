@@ -101,12 +101,60 @@ internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
             throw HdcException("UITest closed the display-rotation connection.")
         }
 
+    private fun hypium(method: String, receiver: String?, args: List<Any>, timeout: Duration): JsonNode = exchange(
+        "callHypiumApi", mapOf("api" to method, "this" to receiver, "args" to args, "message_type" to "hypium"), timeout)
+
     private fun driverCall(api: String, arguments: List<Any>, timeout: Duration): JsonNode {
-        fun call(method: String, receiver: String?, args: List<Any>): JsonNode = exchange(
-            "callHypiumApi", mapOf("api" to method, "this" to receiver, "args" to args, "message_type" to "hypium"), timeout)
-        val receiver = driverRef ?: call("Driver.create", null, emptyList()).takeIf(JsonNode::isTextual)?.asText()
+        val receiver = driverRef ?: hypium("Driver.create", null, emptyList(), timeout).takeIf(JsonNode::isTextual)?.asText()
             ?.takeIf(String::isNotBlank)?.also { driverRef = it } ?: throw HdcException("UITest returned no driver reference")
-        return call(api, receiver, arguments)
+        return hypium(api, receiver, arguments, timeout)
+    }
+
+    /** Positive proof only. Never return a Component handle or a point that could be tapped later. */
+    @Synchronized
+    fun visibleId(id: String, width: Int, height: Int, timeout: Duration): IdLookup {
+        readDeadlineNanos = System.nanoTime() + timeout.toNanos()
+        val owned = mutableListOf<String>()
+        fun remember(ref: JsonNode, type: String): String {
+            val value = ref.textValue()?.takeIf { it.matches(Regex("$type#[0-9]{1,16}")) }
+                ?: throw HdcException("UITest returned an invalid $type reference")
+            owned.add(value)
+            return value
+        }
+        try {
+            val selector = remember(hypium("On.id", "On#seed", listOf(id), timeout), "On")
+            try {
+                val hits = driverCall("Driver.findComponents", listOf(selector), timeout)
+                if (hits.isNull || hits.isArray && hits.isEmpty) return IdLookup.MISS
+                if (!hits.isArray || hits.size() > 4096) throw HdcException("Invalid UITest component list")
+                hits.forEach { remember(it, "Component") }
+                if (hits.size() != 1) return IdLookup.AMBIGUOUS
+                val component = owned.last()
+                if (hypium("Component.getId", component, emptyList(), timeout).textValue() != id) return IdLookup.MISMATCH
+                val bounds = hypium("Component.getBounds", component, emptyList(), timeout)
+                fun edge(name: String) = bounds.path(name).takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt()
+                val left = edge("left") ?: return IdLookup.OUTSIDE
+                val top = edge("top") ?: return IdLookup.OUTSIDE
+                val right = edge("right") ?: return IdLookup.OUTSIDE
+                val bottom = edge("bottom") ?: return IdLookup.OUTSIDE
+                if (edge("displayId") != 0 || left < 0 || top < 0 || right <= left || bottom <= top ||
+                    right > width || bottom > height) return IdLookup.OUTSIDE
+                return IdLookup.HIT
+            } finally {
+                // Never send references from a lost connection to a new daemon.
+                if (connection != null) {
+                    for (refs in owned.chunked(128)) {
+                        if (!hypium("BackendObjectsCleaner", null, refs, timeout).isNull) {
+                            throw HdcException("UITest did not confirm reference cleanup")
+                        }
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            close()
+            if (error is EOFException) throw HdcException("UITest closed the ID lookup connection", error)
+            throw error
+        }
     }
 
     private fun exchange(method: String, params: Map<String, Any?>, timeout: Duration): JsonNode {
@@ -166,6 +214,8 @@ internal class LoopbackLayoutChannel(private val port: Int) : AutoCloseable {
         driverRef = null
     }
 }
+
+internal enum class IdLookup { HIT, MISS, AMBIGUOUS, MISMATCH, OUTSIDE }
 
 private const val MAX_FRAME = 8 * 1024 * 1024
 

@@ -27,6 +27,54 @@ class HarmonyOsAgentAttemptStoreTest {
     @TempDir lateinit var root: Path
     private val mapper = jacksonObjectMapper()
 
+    @Test fun `a replay keeps the atomic step pair current and publishes matching final copies`() {
+        val attempt = register()
+        attempt.useReplayCheckpoints()
+        fun read(name: String) = mapper.readTree(attempt.directory.resolve(name).toFile())
+        val step = attempt.startStep("screen.yaml", 2, "TapOnElementCommand", true)
+        val start = read("state.json")
+        assertThat(start["result"]["data"]["effects"].asText()).isEqualTo("possible")
+        assertThat(start["evidence"]["data"]["entries"][0]["status"].asText()).isEqualTo("unknown")
+        val derived = read("result.json")["revision"].asLong()
+        attempt.finishPassedStep(step, listOf("step=1 input=1 kind=INPUT_TAP receipt=confirmed"))
+        val checked = read("state.json")
+        assertThat(checked["evidence"]["data"]["entries"][0]["status"].asText()).isEqualTo("passed")
+        assertThat(checked["result"]["revision"].asLong()).isGreaterThan(derived)
+        assertThat(read("result.json")["revision"].asLong()).isEqualTo(derived)
+        attempt.finishSuccess()
+        val final = read("state.json")
+        assertThat(final["result"]).isEqualTo(read("result.json"))
+        assertThat(final["evidence"]).isEqualTo(read("evidence-index.json"))
+        val manifest = read("agent-manifest.json")
+        for (item in manifest["files"]) {
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(Files.readAllBytes(attempt.directory.resolve(item["path"].asText())))
+            assertThat(item["sha256"].asText()).isEqualTo(java.util.HexFormat.of().formatHex(hash))
+        }
+    }
+
+    @Test fun `a replay dying before the next publication cannot lose a dispatched step`() {
+        val run = uuid()
+        val id = uuid()
+        val attempt = register(run, id)
+        attempt.useReplayCheckpoints()
+        val step = attempt.startStep("screen.yaml", 1, "InputTextCommand", true)
+        attempt.closeOwner()
+        val data = json(HarmonyOsAgentAttemptStore(root).result(run, id))["data"]
+        assertThat(data["status"].asText()).isEqualTo("unknown")
+        assertThat(data["effects"].asText()).isEqualTo("possible")
+        assertThat(data["error"]["code"].asText()).isEqualTo("EXECUTOR_LOST")
+        val evidence = mapper.readTree(attempt.directory.resolve("evidence-index.json").toFile())
+        val entries = evidence["data"]["entries"]
+        assertThat(entries.size()).isEqualTo(2)
+        val dispatched = entries.single { !it["stepId"].isNull }
+        assertThat(dispatched["stepId"].asText()).isEqualTo(step)
+        assertThat(dispatched["status"].asText()).isEqualTo("unknown")
+        val failure = entries.single { it["stepId"].isNull }
+        assertThat(failure["error"]["code"].asText()).isEqualTo("EXECUTOR_LOST")
+        assertThat(data["cleanup"]["state"].asText()).isEqualTo("unknown")
+    }
+
     @Test fun `successful command and transport share one revision after the durable start checkpoint`() {
         val attempt = register()
         val id = attempt.startStep("flow.yaml", 0, "TapCommand", true)

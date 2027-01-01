@@ -249,6 +249,7 @@ class Orchestra(
         val context: ExecutionContext,
         val transport: StepTransport?,
         var terminal: Boolean = false,
+        var nextMayUseLayout: Boolean = false,
         val elementWaits: MutableList<ElementWaitObservation> = mutableListOf(),
     )
     private val executingCommands = ArrayDeque<ExecutingCommand>()
@@ -538,7 +539,7 @@ class Orchestra(
                         // failed command instead of leaving the step stuck in RUNNING.
                         val evaluatedCommand = command.evaluateScripts(jsEngine)
                         updateMetadata(command, getMetadata(command).copy(evaluatedCommand = evaluatedCommand))
-                        executeObserved(evaluatedCommand, config)
+                        executeObserved(evaluatedCommand, config, commands.getOrNull(index + 1))
                         dispatchFinished(command, CommandOutcome.Completed, sequenceNumber)
                         onCommandComplete(index, command)
                     } catch (e: MaestroException) {
@@ -601,8 +602,14 @@ class Orchestra(
     /**
      * Returns true if the command mutated device state (i.e. interacted with the device), false otherwise.
      */
-    private suspend fun executeObserved(command: MaestroCommand, config: MaestroConfig?): Boolean {
-        val trace = executingCommands.last().transport ?: return executeCommand(command, config)
+    private suspend fun executeObserved(command: MaestroCommand, config: MaestroConfig?, next: MaestroCommand?): Boolean {
+        val frame = executingCommands.last()
+        val trace = frame.transport ?: return executeCommand(command, config)
+        // Avoid a point query that forces an extra full layout for an adjacent selector.
+        frame.nextMayUseLayout = when (next?.asCommand()) {
+            is TapOnElementCommand, is AssertConditionCommand, is AssertCommand -> true
+            else -> false
+        }
         return trace.observe { executeCommand(command, config) }
     }
 
@@ -767,11 +774,24 @@ class Orchestra(
                         }
                         previous.takeIf { hit }
                     } else null
-                    // Retain the original clock across a chain of hits. A miss always polls the device.
-                    lookupSample = cached?.copy(context = context, firstAfterTap = null) ?: findElement(
-                        selector, command.optional, lookupTimeout, captureHierarchyOnFailure = false,
-                        retainFullHierarchy = reusable,
-                    ).takeIf { reusable }?.let { LookupSample(it.hierarchy, context) }
+                    // A focused lookup cannot supply a full tree to the next command. A miss, a duplicate,
+                    // or an unsupported endpoint consumes only part of the existing lookup budget.
+                    val id = selector.idRegex
+                    val started = System.nanoTime()
+                    val proved = cached == null && reusable && execution?.nextMayUseLayout == false &&
+                        id != null && selector.copy(idRegex = null) == ElementSelector() &&
+                        StepTransport.measure(StepTransport.Phase.LOOKUP) {
+                            (maestro.driver as HarmonyOSDriver).confirmsVisibleId(id, lookupTimeout)
+                        }
+                    lookupSample = when {
+                        cached != null -> cached.copy(context = context, firstAfterTap = null)
+                        proved -> null
+                        else -> findElement(
+                            selector, command.optional,
+                            (lookupTimeout - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).coerceAtLeast(0L),
+                            captureHierarchyOnFailure = false, retainFullHierarchy = reusable,
+                        ).takeIf { reusable }?.let { LookupSample(it.hierarchy, context) }
+                    }
                 } else null,
                 onElementWait = if (execution != null && maestro.driver is HarmonyOSDriver) { observation ->
                     execution.elementWaits.add(observation)
@@ -1445,7 +1465,7 @@ class Orchestra(
                             // failed command instead of leaving the step stuck in RUNNING.
                             val evaluatedCommand = command.evaluateScripts(jsEngine)
                             updateMetadata(command, getMetadata(command).copy(evaluatedCommand = evaluatedCommand))
-                            executeObserved(evaluatedCommand, config)
+                            executeObserved(evaluatedCommand, config, commands.getOrNull(index + 1))
                                 .also {
                                     dispatchFinished(command, CommandOutcome.Completed, sequenceNumber)
                                     onCommandComplete(index, command)

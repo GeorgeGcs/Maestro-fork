@@ -922,6 +922,7 @@ class HarmonyOSDriverTest {
                     else driver.waitForAppToSettle(null, null, 1000)
                 }).isSameInstanceAs(error)
                 val reads = device.layoutReads + device.screenshots
+                assertThat(driver.commandCompletionUnconfirmed).isTrue()
                 assertThat(driver.isShutdown()).isTrue()
                 assertThat(assertThrows(HdcTimeoutException::class.java) { driver.inputText("later action") }).isSameInstanceAs(error)
                 assertThrows(HdcTimeoutException::class.java) { driver.takeScreenshot(Buffer(), false) }

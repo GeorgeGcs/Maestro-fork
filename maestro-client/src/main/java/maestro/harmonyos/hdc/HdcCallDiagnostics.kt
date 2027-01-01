@@ -54,7 +54,7 @@ internal class HdcCallDiagnostics(
     operationId: String? = null,
     private val emitLine: (String) -> Unit = ::log,
 ) {
-    enum class Phase { DISPATCH, SPAWN, WAIT_EXIT, STDOUT_READ, STDERR_READ, DRAIN_STDOUT, DRAIN_STDERR, TERMINATE, CUSTOM_RUNNER, HOST_RETURN, CHECK_RESULT, FINISH }
+    enum class Phase { DISPATCH, SPAWN, WAIT_EXIT, WAIT_CHILDREN, STDOUT_READ, STDERR_READ, DRAIN_STDOUT, DRAIN_STDERR, TERMINATE, CUSTOM_RUNNER, HOST_RETURN, CHECK_RESULT, FINISH }
 
     private val callId = UUID.randomUUID().toString()
     private val operationId = safeId(operationId)

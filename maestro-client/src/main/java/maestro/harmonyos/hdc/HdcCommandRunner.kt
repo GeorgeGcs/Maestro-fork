@@ -161,10 +161,13 @@ class ProcessHdcCommandRunner(
             if (process.waitFor(minOf(remainingNanos(deadline, timeout), poll), TimeUnit.NANOSECONDS)) break
         }
         val exit = process.exitValue()
-        // Windows can signal the client before its short-lived helpers have exited.
-        // Keep checking ownership and draining both streams within the original budget.
-        if (tree.identities().size > 1) {
-            val grace = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+        diagnostics.end(Phase.WAIT_EXIT, exit = exit)
+        // The Windows console host or a helper writing a trailing receipt may still be alive.
+        // Bound the extra drain by the ORIGINAL deadline. Never ignore a process based on its
+        // name or accept the root's exit status as a device receipt.
+        if (tree.identities().size > 1 && tree.hasUnconfirmedProcesses()) {
+            diagnostics.begin(Phase.WAIT_CHILDREN)
+            val grace = System.nanoTime() + minOf(remainingNanos(deadline, timeout), TimeUnit.SECONDS.toNanos(3))
             while (tree.hasUnconfirmedProcesses()) {
                 val remaining = minOf(remainingNanos(deadline, timeout), grace - System.nanoTime())
                 if (remaining <= 0) throw HdcException("HDC exited while an observed input process was still unconfirmed")
@@ -174,8 +177,8 @@ class ProcessHdcCommandRunner(
                 val stderr = pump(process.errorStream, err, "stderr", Phase.STDERR_READ)
                 if (!stdout && !stderr) TimeUnit.NANOSECONDS.sleep(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(10)))
             }
+            diagnostics.end(Phase.WAIT_CHILDREN)
         }
-        diagnostics.end(Phase.WAIT_EXIT, exit = exit)
         fun drain(stream: InputStream, sink: ByteArrayOutputStream, name: String, read: Phase, phase: Phase): String {
             diagnostics.begin(phase)
             while (pump(stream, sink, name, read)) {

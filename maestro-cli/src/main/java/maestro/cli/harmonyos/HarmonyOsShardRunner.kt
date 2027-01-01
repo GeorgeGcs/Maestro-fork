@@ -104,7 +104,10 @@ internal class HarmonyOsShardRunner(
     private val suiteName: String?,
     private val output: Path?,
     private val hapPreparation: HarmonyOsHapOptions? = null,
+    private val localReplay: Boolean = false,
 ) {
+    var completed: ShardBatch? = null
+        private set
     private var preparedApp: PreparedHarmonyOsApp? = null
     private val json = jacksonObjectMapper()
     private val clock = System.nanoTime()
@@ -160,7 +163,9 @@ internal class HarmonyOsShardRunner(
         val (result, combined) = HarmonyOsShardResults.combine(plan, workers, elapsedMs, inputsMatch)
         val junit = root.resolve("junit.xml")
         HarmonyOsShardResults.report(combined, ReportFormat.JUNIT, suiteName, junit)
-        HarmonyOsShardResults.write(root.resolve("summary.json"), result.copy(junitSha256 = HarmonyOsShardResults.fileHash(junit)))
+        val receipt = result.copy(junitSha256 = HarmonyOsShardResults.fileHash(junit))
+        HarmonyOsShardResults.write(root.resolve("summary.json"), receipt)
+        completed = receipt
         // A failed secondary export must not lose the canonical record of the completed sessions.
         if (format != ReportFormat.NOOP) {
             val destination = output ?: if (format == ReportFormat.JUNIT) junit else root.resolve("report.html")
@@ -217,6 +222,7 @@ internal class HarmonyOsShardRunner(
                     "assignment" to assignment),
             )
             agent = report
+            if (localReplay) report.useReplayCheckpoints()
             attempt = root.relativize(report.directory).joinToString("/")
             val session = report.sessionStarted(device)
             val driverConfig = HarmonyOsSessionSupport.driverConfig().copy(concurrentShard = devices.size > 1)

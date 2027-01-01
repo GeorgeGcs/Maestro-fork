@@ -25,6 +25,9 @@ import maestro.harmonyos.driver.HarmonyOSHap
 import maestro.harmonyos.driver.HarmonyOSHostFrameRecording
 import maestro.harmonyos.driver.HarmonyOSScreenFrame
 import maestro.harmonyos.driver.StepTransport
+import maestro.harmonyos.driver.HarmonyOSIdQuery
+import maestro.harmonyos.driver.simpleHarmonyId
+import maestro.harmonyos.driver.HarmonyOSPolling
 import maestro.harmonyos.driver.HarmonyOSWebCheck
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.driver.requireIdentifier
@@ -78,7 +81,7 @@ class HarmonyOSDriver(
     private var connectedPixels: Pair<Int, Int>? = null
 
     val recorderDisplaySize: Pair<Int, Int> get() = checkNotNull(connectedPixels) { "Recorder driver is disconnected" }
-    private data class HierarchySample(val root: TreeNode, val finishedAt: Long)
+    private data class HierarchySample(val root: TreeNode, val startedAt: Long, val finishedAt: Long = System.nanoTime())
     private var lastHierarchy: HierarchySample? = null
 
     override fun name(): String = "HarmonyOS"
@@ -152,7 +155,8 @@ class HarmonyOSDriver(
         if (!useDisplaySize || device !is HdcHarmonyOSDevice) return null
         requireOpen()
         val (root, size) = query {
-            device.layoutWithDisplay(config.commandTimeout)?.also { lastHierarchy = HierarchySample(it.first, System.nanoTime()) }
+            val started = System.nanoTime()
+            device.layoutWithDisplay(config.commandTimeout)?.also { lastHierarchy = HierarchySample(it.first, started) }
         } ?: return null
         val info = if (size == null) deviceInfo() else rememberSize(size.first, size.second)
         return ViewHierarchy(root.filterOutOfBounds(info.widthGrid, info.heightGrid) ?: root)
@@ -313,7 +317,29 @@ class HarmonyOSDriver(
 
     fun contentDescriptor(timeout: Duration): TreeNode {
         requireOpen()
-        return query { device.hierarchy(minOf(timeout, config.commandTimeout)).also { lastHierarchy = HierarchySample(it, System.nanoTime()) } }
+        return query {
+            val started = System.nanoTime()
+            device.hierarchy(minOf(timeout, config.commandTimeout)).also { lastHierarchy = HierarchySample(it, started) }
+        }
+    }
+
+    /** Only useful for a positive ID-only assertion without a following consumer of the tree. */
+    fun confirmsVisibleId(id: String, budgetMs: Long): Boolean {
+        if (config.idQuery == HarmonyOSIdQuery.OFF || config.arkWebPort != null || config.accessibilityLayout ||
+            !simpleHarmonyId.matches(id) || budgetMs < 500L || !useDisplaySize) return false
+        requireOpen()
+        val size = lastDeviceInfo ?: return false
+        val timeout = minOf(config.commandTimeout, Duration.ofMillis(minOf(1500L, budgetMs / 3)))
+        return query { device.confirmsVisibleId(id, size.widthGrid, size.heightGrid, timeout, config.idQuery) }
+    }
+
+    internal fun confirmationDelayMs(base: Long, hierarchy: ViewHierarchy): Long {
+        val sample = lastHierarchy ?: return base
+        if (!config.adaptiveWait || config.arkWebPort != null || config.accessibilityLayout ||
+            !HarmonyOSPolling.ordinaryWindow(hierarchy.root, activeAppId ?: config.layoutAppId)) return base
+        return HarmonyOSPolling.delayMs(base, sample.finishedAt - sample.startedAt).also {
+            if (it < base) StepTransport.active()?.record("adaptive=confirm delayMs=$it")
+        }
     }
 
     override fun queryOnDeviceElements(query: OnDeviceElementQuery): List<TreeNode> =
@@ -417,7 +443,10 @@ class HarmonyOSDriver(
         out.flush()
     }
 
-    override fun isShutdown(): Boolean = !opened || queryFailure != null || !device.isAvailable()
+    /** No I/O. A pending transport error makes this session unusable even if cleanup later succeeds. */
+    val commandCompletionUnconfirmed: Boolean get() = queryFailure != null
+
+    override fun isShutdown(): Boolean = !opened || commandCompletionUnconfirmed || !device.isAvailable()
 
     override fun waitUntilScreenIsStatic(timeoutMs: Long): Boolean {
         requireOpen()
@@ -469,6 +498,8 @@ class HarmonyOSDriver(
         var previous = recentHierarchyMatching(initialHierarchy)
         lastHierarchy = null
         var previousSampleNanos = 0L
+        val adaptive = config.adaptiveWait && config.arkWebPort == null && !config.accessibilityLayout &&
+            timeoutMs == null && previous == null && StepTransport.active()?.watchingTap() == true
         // Reuse a matching pre-action sample from this driver. Input invalidates the sample.
         // Post-action settling still needs two fresh samples.
         while (true) {
@@ -485,8 +516,18 @@ class HarmonyOSDriver(
                     return ViewHierarchy(current)
                 }
             }
+            // Count read time toward the first interval only. Once movement is observed, restore
+            // the full delay. The number of independent observations is unchanged.
+            val delay = if (adaptive && previous == null && HarmonyOSPolling.ordinaryWindow(current, owner)) {
+                val normal = config.pollInterval.toMillis()
+                val waitMs = HarmonyOSPolling.delayMs(normal, previousSampleNanos)
+                if (waitMs < normal) {
+                    StepTransport.active()?.record("adaptive=settle delayMs=$waitMs")
+                    Duration.ofMillis(waitMs)
+                } else config.pollInterval
+            } else config.pollInterval
             previous = current
-            if (!pause(deadline)) return null
+            if (!pause(deadline, delay)) return null
         }
     }
 
@@ -809,8 +850,8 @@ class HarmonyOSDriver(
         return deadline - System.nanoTime() >= maxOf(1L, previousNanos)
     }
 
-    private fun pause(deadline: Long): Boolean {
-        val nanos = minOf(config.pollInterval.toNanos(), deadline - System.nanoTime())
+    private fun pause(deadline: Long, interval: Duration = config.pollInterval): Boolean {
+        val nanos = minOf(interval.toNanos(), deadline - System.nanoTime())
         if (nanos <= 0) return false
         try {
             Thread.sleep(nanos / 1_000_000, (nanos % 1_000_000).toInt())

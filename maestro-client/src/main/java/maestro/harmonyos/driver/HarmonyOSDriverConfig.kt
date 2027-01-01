@@ -3,6 +3,8 @@ package maestro.harmonyos.driver
 import java.time.Duration
 import java.nio.file.Path
 
+enum class HarmonyOSIdQuery { OFF, AUTO, ALWAYS }
+
 data class HarmonyOSDriverConfig(
     val abilityName: String? = null,
     val moduleName: String? = null,
@@ -28,6 +30,8 @@ data class HarmonyOSDriverConfig(
     // A recorder can attach to an already running app, without calling launchApp.
     val layoutAppId: String? = null,
     val concurrentShard: Boolean = false,
+    val idQuery: HarmonyOSIdQuery = HarmonyOSIdQuery.OFF,
+    val adaptiveWait: Boolean = false,
 ) {
     init {
         require((layoutRpcPort == null) == (layoutRpcDevice == null)) { "Set both layout RPC port and target device" }

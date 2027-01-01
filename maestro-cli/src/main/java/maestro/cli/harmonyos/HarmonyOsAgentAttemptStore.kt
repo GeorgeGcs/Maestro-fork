@@ -153,6 +153,14 @@ internal class AgentAttempt internal constructor(
         private set
     private var cancellationHandler: (() -> Unit)? = null
     private var sessionCleanupConfirmed = false
+    private var replayCheckpoints = false
+
+    // Only a local replay may defer derived files between steps. The authoritative checkpoint
+    // remains atomic, synchronous and complete before issuing an action and after every outcome.
+    @Synchronized internal fun useReplayCheckpoints() {
+        check(!hasStarted && !isTerminal && entries.isEmpty())
+        replayCheckpoints = true
+    }
 
     @Synchronized fun result(): Map<String, Any?> = snapshot(HarmonyOsAgentProtocol.document("runResult", revision, data))
     @Synchronized fun evidence(): Map<String, Any?> = snapshot(HarmonyOsAgentProtocol.document("evidenceIndex", revision,
@@ -230,7 +238,7 @@ internal class AgentAttempt internal constructor(
         val source = flow?.let { mapOf("flow" to it, "commandIndex" to index, "commandName" to name) }
         entries += linkedMapOf("stepId" to stepId, "source" to source,
             "status" to "unknown", "error" to null, "evidence" to mutableListOf<Map<String, Any?>>())
-        persist()
+        persist(stepCheckpoint = true)
         return stepId
     }
 
@@ -272,7 +280,7 @@ internal class AgentAttempt internal constructor(
         entry["status"] = status
         entry["error"] = error?.toMap()
         if (error != null) data["failedStepId"] = stepId
-        persist()
+        persist(stepCheckpoint = error == null && status == "passed")
     }
 
     @Synchronized fun recordFile(stepId: String?, kind: String, path: Path, phase: String, capturedAt: Instant = Instant.now()) {
@@ -406,13 +414,14 @@ internal class AgentAttempt internal constructor(
         activeAttempts.remove(directory, this)
     }
 
-    @Synchronized internal fun persist() {
+    @Synchronized internal fun persist(stepCheckpoint: Boolean = false) {
         val interrupted = Thread.interrupted()
         try {
             revision++
             val result = result()
             val evidence = evidence()
             writeJson(directory.resolve("state.json"), mapOf("result" to result, "evidence" to evidence))
+            if (replayCheckpoints && stepCheckpoint && !isTerminal && !isCancellationRequested) return
             writeJson(directory.resolve("evidence-index.json"), evidence)
             writeJson(directory.resolve("result.json"), result)
             val files = (listOf("input.json", "result.json", "evidence-index.json", "state.json", "registration.json") +
@@ -443,7 +452,7 @@ internal class AgentAttempt internal constructor(
         ).also { entries += it }
         @Suppress("UNCHECKED_CAST") val collection = entry["evidence"] as MutableList<Map<String, Any?>>
         collection += evidence
-        persist()
+        persist(stepCheckpoint = entry["status"] == "passed" && evidence["state"] == "available")
     }
 
     private fun relative(path: Path): String {

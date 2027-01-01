@@ -1,0 +1,9 @@
+appId: ${APP_ID}
+---
+- assertNotVisible:
+    id: other-screen
+- assertVisible:
+    id: open-form
+    enabled: true
+- assertVisible:
+    id: "open-.*"

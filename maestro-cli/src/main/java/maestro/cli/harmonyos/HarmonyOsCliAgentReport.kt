@@ -59,6 +59,8 @@ class HarmonyOsCliAgentReport private constructor(private val attempt: AgentAtte
 
     init { Runtime.getRuntime().addShutdownHook(shutdownHook) }
 
+    internal fun useReplayCheckpoints() = attempt.useReplayCheckpoints()
+
     fun selectedDevice(deviceId: String) = attempt.setDeviceId(deviceId)
 
     @Synchronized internal fun sessionStarted(deviceId: String): UUID {

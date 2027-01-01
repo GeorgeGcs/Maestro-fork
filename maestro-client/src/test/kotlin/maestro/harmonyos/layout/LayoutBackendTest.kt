@@ -295,6 +295,67 @@ class LayoutBackendTest {
         }
     }
 
+    @Test
+    fun `an ID hit must be unique on the primary screen and release all temporary handles`() {
+        listener().use { server ->
+            val executor = Executors.newSingleThreadExecutor()
+            val device = HdcFixture(server.localPort).device(requireLayoutRpc = true)
+            try {
+                val peer = executor.submit {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        val input = socket.getInputStream().buffered()
+                        val output = socket.getOutputStream()
+                        val mapper = ObjectMapper()
+                        fun respond(api: String, result: Any?, args: List<String>? = null) {
+                            val request = mapper.readTree(receiveLayoutFrame(input))
+                            val params = request["params"]
+                            check(params["api"].asText() == api)
+                            if (args != null) check(params["args"].map { it.asText() } == args)
+                            output.write(mapper.writeValueAsBytes(mapOf("result" to result)))
+                        }
+                        repeat(6) { index ->
+                            respond("On.id", "On#$index", listOf("open"))
+                            if (index == 0) respond("Driver.create", "Driver#1")
+                            val matches = when (index) {
+                                0 -> null
+                                1 -> listOf("Component#1", "Component#2")
+                                else -> listOf("Component#3")
+                            }
+                            respond("Driver.findComponents", matches, listOf("On#$index"))
+                            if (index >= 2) respond("Component.getId", if (index == 2) "other" else "open")
+                            if (index >= 3) respond("Component.getBounds", mapOf(
+                                "left" to 10, "top" to 10, "right" to if (index == 3) 800 else 30, "bottom" to 70,
+                                "displayId" to if (index == 4) 1 else 0))
+                            respond("BackendObjectsCleaner", null, listOf("On#$index") + matches.orEmpty())
+                        }
+                        respond("On.id", null)
+                    }
+                    server.accept().use { socket ->
+                        socket.soTimeout = 3000
+                        check(String(receiveLayoutFrame(socket.getInputStream().buffered())).contains("captureLayout"))
+                        socket.getOutputStream().write("""{"result":{"attributes":{"text":"fresh"},"children":[]}}""".toByteArray())
+                    }
+                }
+                device.connect()
+                fun lookup(id: String) = device.confirmsVisibleId(id, 400, 800, budget,
+                    maestro.harmonyos.driver.HarmonyOSIdQuery.ALWAYS)
+                assertThat(lookup("a.*")).isFalse()
+                repeat(5) { assertThat(lookup("open")).isFalse() }
+                assertThat(lookup("open")).isTrue()
+                // Unknown/unsupported selector result deactivates point queries, not the required RPC channel.
+                assertThat(lookup("open")).isFalse()
+                assertThat(lookup("open")).isFalse()
+                assertThat(device.hierarchy(budget).attributes["text"]).isEqualTo("fresh")
+                assertThat(device.hasUnconfirmedWork()).isFalse()
+                peer.get(5, TimeUnit.SECONDS)
+            } finally {
+                device.disconnect()
+                executor.shutdownNow()
+            }
+        }
+    }
+
     private inner class HdcFixture(private val port: Int, private val owner: String = deviceId) {
         var dumps = 0
         var clicks = 0

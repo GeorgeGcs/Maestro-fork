@@ -6,6 +6,7 @@ import maestro.cli.harmonyos.AgentError
 import maestro.cli.harmonyos.AgentProtocolException
 import maestro.drivers.HarmonyOSDriver
 import maestro.harmonyos.driver.HarmonyOSDriverConfig
+import maestro.harmonyos.driver.HarmonyOSIdQuery
 import maestro.harmonyos.driver.HarmonyOSArkWebTarget
 import maestro.harmonyos.hdc.HdcClient
 import maestro.harmonyos.hdc.HdcException
@@ -100,6 +101,17 @@ internal object HarmonyOsSessionSupport {
 
     fun driverConfig(environment: Map<String, String> = System.getenv()): HarmonyOSDriverConfig =
         HarmonyOSDriverConfig(
+            idQuery = when (environment["MAESTRO_HARMONYOS_ID_QUERY"]?.trim()) {
+                null, "", "off" -> HarmonyOSIdQuery.OFF
+                "auto" -> HarmonyOSIdQuery.AUTO
+                "always" -> HarmonyOSIdQuery.ALWAYS
+                else -> throw CliError("MAESTRO_HARMONYOS_ID_QUERY must be off, auto or always.")
+            },
+            adaptiveWait = when (environment["MAESTRO_HARMONYOS_ADAPTIVE_WAIT"]?.trim()) {
+                null, "", "false" -> false
+                "true" -> true
+                else -> throw CliError("MAESTRO_HARMONYOS_ADAPTIVE_WAIT must be true or false.")
+            },
             abilityName = environment["MAESTRO_HARMONYOS_ABILITY"]?.trim()?.takeIf { it.isNotEmpty() },
             moduleName = environment["MAESTRO_HARMONYOS_MODULE"]?.trim()?.takeIf { it.isNotEmpty() },
             arkWebPort = environment["MAESTRO_HARMONYOS_ARKWEB_PORT"]?.let {

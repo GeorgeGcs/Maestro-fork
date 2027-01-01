@@ -1,7 +1,14 @@
 package maestro.cli.harmonyos
 
 import com.google.common.truth.Truth.assertThat
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
+import maestro.Maestro
 import maestro.cli.CliError
+import maestro.cli.runner.TestSuiteInteractor
+import maestro.drivers.HarmonyOSDriver
+import maestro.orchestra.workspace.WorkspaceExecutionPlanner
 import maestro.cli.model.FlowStatus
 import maestro.cli.model.TestExecutionSummary.FlowResult
 import maestro.cli.model.TestExecutionSummary.SuiteResult
@@ -27,6 +34,24 @@ class HarmonyOsShardRunnerTest {
     @TempDir lateinit var root: Path
     private val aggregate = HarmonyOsShardResults
     private val entries = listOf("first/login.yaml", "second/login.yaml").map { ShardEntry(it, "b".repeat(64)) }
+
+    @Test fun anUnconfirmedInputBlocksBothExecutionListsBeforeTheNextYamlIsOpened() = runBlocking {
+        val driver = mockk<HarmonyOSDriver>()
+        every { driver.commandCompletionUnconfirmed } returns true
+        val maestro = mockk<Maestro>()
+        every { maestro.driver } returns driver
+        // Neither entry exists. Even opening the next YAML would cause a different error.
+        val plan = WorkspaceExecutionPlanner.ExecutionPlan(
+            listOf(root.resolve("second.yaml")),
+            WorkspaceExecutionPlanner.FlowSequence(listOf(root.resolve("first.yaml")), continueOnFailure = true),
+        )
+        val result = TestSuiteInteractor(maestro = maestro, reporter = mockk()).runTestSuite(
+            plan, null, emptyMap(), root,
+        )
+        assertThat(result.passed).isFalse()
+        assertThat(result.totalTests).isEqualTo(0)
+        assertThat(result.suites.single().flows).isEmpty()
+    }
 
     @Test fun requestedOrderWinsAndInvalidDevicesDoNotStartDiscovery() {
         val calls = AtomicInteger()

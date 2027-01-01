@@ -36,6 +36,7 @@ import maestro.cli.command.HarmonyOsFlowInputsCommand
 import maestro.cli.command.HarmonyOsCalibrateCommand
 import maestro.cli.command.HarmonyOsImpactCommand
 import maestro.cli.command.HarmonyOsPlanCommand
+import maestro.cli.command.HarmonyOsReplayCommand
 import maestro.cli.command.HarmonyOsPrepareAppCommand
 import maestro.cli.command.HarmonyOsRecoveryCommand
 import maestro.cli.command.HarmonyOsCleanupRecoveryCommand
@@ -94,6 +95,7 @@ import kotlin.system.exitProcess
         HarmonyOsFlowInputsCommand::class,
         HarmonyOsImpactCommand::class,
         HarmonyOsPlanCommand::class,
+        HarmonyOsReplayCommand::class,
         HarmonyOsCalibrateCommand::class,
         HarmonyOsPrepareAppCommand::class,
         HarmonyOsRecoveryCommand::class,
@@ -162,6 +164,10 @@ private fun printVersion() {
 // which subcommand owns the invocation, including malformed options on the offline command.
 internal fun isOfflineFlowCheck(args: Array<String>): Boolean {
     val offline = setOf("harmonyos-check", "harmonyos-impact", "harmonyos-plan", "harmonyos-calibrate", "harmonyos-flow-inputs")
+    return ownsCommand(args, offline)
+}
+
+private fun ownsCommand(args: Array<String>, offline: Set<String>): Boolean {
     if (args.none { it in offline }) return false
     val cli = CommandLine(App()).setExpandAtFiles(false).setCaseInsensitiveEnumValuesAllowed(true)
     return try {
@@ -188,7 +194,8 @@ fun main(launcherArgs: Array<String>) {
         exitProcess(CommandLine(App()).setCaseInsensitiveEnumValuesAllowed(true).setExpandAtFiles(false)
             .setOut(PrintWriter(HarmonyOsBridgeStdout.output, true, Charsets.UTF_8)).execute(*args))
     }
-    if (args.any { it in setOf("harmonyos-bridge", "harmonyos-device-pool", "harmonyos-prepare-app", "harmonyos-flow-inputs") }) {
+    val replay = ownsCommand(args, setOf("harmonyos-replay"))
+    if (replay || args.any { it in setOf("harmonyos-bridge", "harmonyos-device-pool", "harmonyos-prepare-app", "harmonyos-flow-inputs") }) {
         HarmonyOsBridgeStdout.claim()
     }
 
@@ -213,6 +220,7 @@ fun main(launcherArgs: Array<String>) {
         Updates.fetchUpdatesAsync()
 
         val commandLine = CommandLine(App())
+            .setExpandAtFiles(!replay)
             .setUsageHelpWidth(160)
             .setCaseInsensitiveEnumValuesAllowed(true)
             .setExecutionStrategy { parseResult ->

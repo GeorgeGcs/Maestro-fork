@@ -11,6 +11,7 @@ import maestro.harmonyos.hdc.HdcCommandException
 import maestro.harmonyos.hdc.HdcException
 import maestro.harmonyos.hdc.HdcTimeoutException
 import maestro.harmonyos.layout.HierarchyReader
+import maestro.harmonyos.layout.IdLookup
 import maestro.harmonyos.layout.hasAccessibilityField
 import maestro.harmonyos.layout.ArkWebLoopback
 import maestro.harmonyos.layout.LoopbackLayoutChannel
@@ -62,6 +63,8 @@ class HdcHarmonyOSDevice(
     private val concurrentShard: Boolean = false,
 ) : HarmonyOSDevice {
     private var rpcMissingAccessibility = false
+    private var idQueryUnsupported = false
+    private val readCosts = HarmonyOSReadCosts()
     private var layoutChannel: LoopbackLayoutChannel? = null
     private var layoutReason = "not_connected"
 
@@ -71,6 +74,7 @@ class HdcHarmonyOSDevice(
 
     private fun layoutRead(backend: String, reason: String, started: Long) {
         val elapsed = (System.nanoTime() - started) / 1_000_000
+        if (backend == "rpc") readCosts.layout(elapsed)
         lastLayout = mapOf("backend" to backend, "reason" to reason)
         logger.info("MAESTRO_LAYOUT backend={} reason={} elapsedMs={}", backend, reason, elapsed)
     }
@@ -96,6 +100,8 @@ class HdcHarmonyOSDevice(
         lastLayout = null
         splitFocusQueries = false
         rpcMissingAccessibility = false
+        idQueryUnsupported = false
+        readCosts.reset()
         layoutChannel?.close()
         layoutChannel = null
         displayRpcUnsupported = false
@@ -319,6 +325,32 @@ class HdcHarmonyOSDevice(
         HarmonyOSSystemScreenRecorder(deviceId, this, { remote, local, timeout ->
             hdc.receiveFile(deviceId, remote, local, timeout)
         }, config, hdc.recordingResources()).start(out)
+
+    override fun confirmsVisibleId(id: String, width: Int, height: Int, timeout: Duration, mode: HarmonyOSIdQuery): Boolean {
+        val channel = layoutChannel ?: return false
+        if (mode == HarmonyOSIdQuery.OFF || idQueryUnsupported || rpcMissingAccessibility ||
+            accessibilityLayout || arkWeb != null || !simpleHarmonyId.matches(id)) return false
+        if (mode == HarmonyOSIdQuery.AUTO && !readCosts.preferId()) {
+            StepTransport.active()?.record("idQuery=skipped reason=full_layout_cheaper")
+            return false
+        }
+        val started = System.nanoTime()
+        val proof = try {
+            checkInterrupted()
+            channel.visibleId(id, width, height, timeout)
+        } catch (_: HdcException) {
+            // Optional read-only API. Reopen the normal channel for layout, even under required RPC.
+            checkInterrupted()
+            idQueryUnsupported = true
+            null
+        }
+        checkInterrupted()
+        val elapsed = (System.nanoTime() - started) / 1_000_000
+        readCosts.lookup(elapsed, proof == IdLookup.HIT)
+        val outcome = proof?.name?.lowercase() ?: "unavailable"
+        StepTransport.active()?.record("idQuery=$outcome elapsedMs=$elapsed")
+        return proof == IdLookup.HIT
+    }
 
     override fun hierarchy(timeout: Duration): TreeNode {
         verifiedArkWebLayout = null
