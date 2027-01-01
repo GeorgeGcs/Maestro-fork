@@ -62,6 +62,11 @@ class StepTransport(private val sequence: Int) {
 
     suspend fun <T> observe(block: suspend () -> T): T = withContext(current.asContextElement(this)) { block() }
 
+    fun visualRegion(pixels: Int, total: Int, profile: String) {
+        require(pixels in 1..total && profile.matches(Regex("[a-f0-9]{64}")))
+        record("visual=regions pixels=$pixels total=$total profile=$profile")
+    }
+
     @Synchronized internal fun query() = ++queries
     @Synchronized internal fun input() = ++inputs
 

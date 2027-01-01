@@ -19,12 +19,13 @@ fun measureScreenshot(
     actual: BufferedImage,
     threshold: Double,
     includeMask: Boolean = false,
+    regions: ScreenshotRegions? = null,
 ): ScreenshotMeasurement {
     require(threshold in 0.0..100.0)
     require(expected.width == actual.width && expected.height == actual.height)
     val mask = if (includeMask) BufferedImage(expected.width, expected.height, BufferedImage.TYPE_BYTE_BINARY) else null
     var count = 0L
-    val result = ScreenshotMatch.evaluate(expected, actual, threshold) { x, y ->
+    val result = ScreenshotMatch.evaluate(expected, actual, threshold, regions = regions) { x, y ->
         count++
         mask?.raster?.setSample(x, y, 0, 1)
     }
@@ -92,6 +93,7 @@ internal object ScreenshotMatch {
         actual: BufferedImage,
         thresholdPercentage: Double,
         pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
+        regions: ScreenshotRegions? = null,
         onDifference: ((Int, Int) -> Unit)? = null,
     ): Result {
         if (expected.width != actual.width || expected.height != actual.height) {
@@ -103,7 +105,7 @@ internal object ScreenshotMatch {
             )
         }
 
-        val matchPct = matchPercentage(expected, actual, pixelToleranceLevel, onDifference)
+        val matchPct = matchPercentage(expected, actual, pixelToleranceLevel, regions, onDifference)
         return if (matchPct >= thresholdPercentage) Result.Match(matchPct) else Result.Mismatch(matchPct)
     }
 
@@ -116,6 +118,7 @@ internal object ScreenshotMatch {
         expected: BufferedImage,
         actual: BufferedImage,
         pixelToleranceLevel: Double = DEFAULT_PIXEL_TOLERANCE,
+        regions: ScreenshotRegions? = null,
         onDifference: ((Int, Int) -> Unit)? = null,
     ): Double {
         require(expected.width == actual.width && expected.height == actual.height) {
@@ -125,11 +128,11 @@ internal object ScreenshotMatch {
         }
         val width = expected.width
         val height = expected.height
-        val totalPixels = width.toLong() * height.toLong()
+        val totalPixels = regions?.comparedPixels?.toLong() ?: (width.toLong() * height.toLong())
         if (totalPixels == 0L) return 100.0
 
         var differing = 0L
-        forEachDifference(expected, actual, pixelToleranceLevel) { x, y ->
+        forEachDifference(expected, actual, pixelToleranceLevel, regions) { x, y ->
             differing++
             onDifference?.invoke(x, y)
         }
@@ -137,10 +140,10 @@ internal object ScreenshotMatch {
     }
 
     /** White marks exactly the pixels counted against the threshold, even a single isolated change. */
-    fun differenceMask(expected: BufferedImage, actual: BufferedImage): BufferedImage {
+    fun differenceMask(expected: BufferedImage, actual: BufferedImage, regions: ScreenshotRegions? = null): BufferedImage {
         require(expected.width == actual.width && expected.height == actual.height)
         val mask = BufferedImage(expected.width, expected.height, BufferedImage.TYPE_BYTE_BINARY)
-        forEachDifference(expected, actual, DEFAULT_PIXEL_TOLERANCE) { x, y -> mask.raster.setSample(x, y, 0, 1) }
+        forEachDifference(expected, actual, DEFAULT_PIXEL_TOLERANCE, regions) { x, y -> mask.raster.setSample(x, y, 0, 1) }
         return mask
     }
 
@@ -148,11 +151,14 @@ internal object ScreenshotMatch {
         expected: BufferedImage,
         actual: BufferedImage,
         pixelToleranceLevel: Double,
+        regions: ScreenshotRegions?,
         differing: (Int, Int) -> Unit,
     ) {
+        require(regions == null || regions.width == expected.width && regions.height == expected.height)
         val differenceConstant = (pixelToleranceLevel * sqrt(255.0 * 255.0 * 3)).pow(2)
         for (y in 0 until expected.height) {
             for (x in 0 until expected.width) {
+                if (regions != null && !regions.includes(x, y)) continue
                 val e = expected.getRGB(x, y)
                 val a = actual.getRGB(x, y)
                 if (e == a) continue

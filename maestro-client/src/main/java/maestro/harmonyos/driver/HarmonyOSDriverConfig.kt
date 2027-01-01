@@ -32,6 +32,7 @@ data class HarmonyOSDriverConfig(
     val concurrentShard: Boolean = false,
     val idQuery: HarmonyOSIdQuery = HarmonyOSIdQuery.OFF,
     val adaptiveWait: Boolean = false,
+    val themeProbe: Boolean = false,
 ) {
     init {
         require((layoutRpcPort == null) == (layoutRpcDevice == null)) { "Set both layout RPC port and target device" }

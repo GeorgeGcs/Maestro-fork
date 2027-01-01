@@ -101,6 +101,11 @@ internal object HarmonyOsSessionSupport {
 
     fun driverConfig(environment: Map<String, String> = System.getenv()): HarmonyOSDriverConfig =
         HarmonyOSDriverConfig(
+            themeProbe = when (environment["MAESTRO_HARMONYOS_THEME_PROBE"]?.trim()) {
+                null, "", "false" -> false
+                "true" -> true
+                else -> throw CliError("MAESTRO_HARMONYOS_THEME_PROBE must be true or false.")
+            },
             idQuery = when (environment["MAESTRO_HARMONYOS_ID_QUERY"]?.trim()) {
                 null, "", "off" -> HarmonyOSIdQuery.OFF
                 "auto" -> HarmonyOSIdQuery.AUTO

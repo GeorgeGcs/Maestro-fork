@@ -557,6 +557,7 @@ class HarmonyOSDriverTest {
         val device = Device()
         val driver = driver(device)
         driver.open()
+        assertThrows(UnsupportedOperationException::class.java) { driver.isDarkModeEnabled() }
         driver.setPermissions("org.example.demo", emptyMap())
         assertThrows(UnsupportedOperationException::class.java) { driver.setPermissions("org.example.demo", mapOf("all" to "allow")) }
         driver.hideKeyboard()

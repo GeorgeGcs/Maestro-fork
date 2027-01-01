@@ -14,6 +14,7 @@ internal class HarmonyOsSelectorWatch private constructor(
     val source: String,
     val pattern: String,
     private val original: Position,
+    val parentPattern: String?,
 ) {
     private data class Host(val window: String?, val id: String?, val instance: String?)
     private data class Position(
@@ -58,12 +59,13 @@ internal class HarmonyOsSelectorWatch private constructor(
     companion object {
         fun start(
             field: String, source: String, pattern: String, frameRoot: TreeNode, appId: String, node: TreeNode,
+            parentPattern: String? = null,
         ): HarmonyOsSelectorWatch {
             val baseline = position(frameRoot, node, appId)
             if (baseline == null || !baseline.inApp) {
                 throw RecorderError("INVALID_PARAMS", "Only a control belonging to the selected application can be compared.")
             }
-            return HarmonyOsSelectorWatch(field, source, pattern, baseline)
+            return HarmonyOsSelectorWatch(field, source, pattern, baseline, parentPattern)
         }
 
         private fun position(root: TreeNode, target: TreeNode, appId: String): Position? {

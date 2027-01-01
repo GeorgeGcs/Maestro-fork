@@ -7,6 +7,7 @@ import maestro.orchestra.AddMediaCommand
 import maestro.orchestra.ApplyConfigurationCommand
 import maestro.orchestra.AssertConditionCommand
 import maestro.orchestra.AssertScreenshotCommand
+import maestro.orchestra.ScreenshotRegions
 import maestro.orchestra.Command
 import maestro.orchestra.CompositeCommand
 import maestro.orchestra.Condition
@@ -217,8 +218,23 @@ internal class FlowInspector(
                         val path = reference(normalizeScreenshotPath(command.path), "screenshot", command.flowPath ?: origin.parent)
                         if (path != null) {
                             report.asset("screenshot", path)
+                            val required = try {
+                                ScreenshotRegions.required()
+                            } catch (error: IllegalArgumentException) {
+                                issue("INVALID_REGIONS", error.message ?: "Invalid region mode.")
+                                false
+                            }
+                            val profile = if (required) reference(
+                                path.fileName.toString() + ScreenshotRegions.SUFFIX, "regions", path.parent,
+                            )?.also { report.asset("regions", it) } else null
                             if (canRun) when (report.screenshots.inspect(path)) {
-                                ScreenshotChecks.Result.VALID -> Unit
+                                ScreenshotChecks.Result.VALID -> if (profile != null) {
+                                    try {
+                                        report.screenshots.verifyRegions(path)
+                                    } catch (_: Exception) {
+                                        issue("INVALID_REGIONS", "Check the bounds, digest and pixel selection in $profile.")
+                                    }
+                                }
                                 ScreenshotChecks.Result.INVALID -> issue("INVALID_SCREENSHOT", "Cannot decode a supported reference image from $path.")
                                 ScreenshotChecks.Result.HEADER_ONLY -> issue("SCREENSHOT_DEFERRED",
                                     "Read only the header of $path because the offline image budget was exceeded. Check it at runtime.", true)

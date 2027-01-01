@@ -199,9 +199,14 @@ class HarmonyOsFlowCheckTest {
         assertThat(screenshot["verification"]["state"].asText()).isEqualTo("unverified")
         for (command in listOf("setLocation: { latitude: 21, longitude: 11 }", "action: clearKeychain",
             "launchApp: { clearKeychain: true }", "travel: { points: ['1,2'] }", "setAirplaneMode: enabled",
-            "toggleAirplaneMode", "setDarkMode: disabled", "toggleDarkMode", "assertDarkMode", "assertLightMode")) {
+            "toggleAirplaneMode", "setDarkMode: disabled", "toggleDarkMode")) {
             val file = flow("- $command")
             assertThat(codes(check(file, "blocked"))).containsExactly("UNSUPPORTED_COMMAND")
+        }
+        for (command in listOf("assertDarkMode", "assertLightMode")) {
+            assertThat(capabilities.single { it["name"].asText() == command }["implementation"].asText())
+                .isEqualTo("experimental")
+            check(flow("- $command"), "passed")
         }
         check(flow("- setLocation: { latitude: 42, longitude: 13, optional: true }"), "deferred")
     }

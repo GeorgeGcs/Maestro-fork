@@ -28,6 +28,7 @@ import maestro.harmonyos.driver.StepTransport
 import maestro.harmonyos.driver.HarmonyOSIdQuery
 import maestro.harmonyos.driver.simpleHarmonyId
 import maestro.harmonyos.driver.HarmonyOSPolling
+import maestro.harmonyos.driver.HarmonyOSThemeProbe
 import maestro.harmonyos.driver.HarmonyOSWebCheck
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.driver.requireIdentifier
@@ -742,7 +743,13 @@ class HarmonyOSDriver(
     }
     override fun isAirplaneModeEnabled(): Boolean = unsupported("airplane mode detection")
     override fun setAirplaneMode(enabled: Boolean): Unit = unsupported("setAirplaneMode")
-    override fun isDarkModeEnabled(): Boolean = unsupported("dark mode detection")
+    override fun isDarkModeEnabled(): Boolean {
+        requireOpen()
+        if (!config.themeProbe) throw UnsupportedOperationException(
+            "System theme assertions require the optional debug helper and ${HarmonyOSThemeProbe.SETTING}=true."
+        )
+        return query { HarmonyOSThemeProbe.read(config.commandTimeout, device::execute) }
+    }
     override fun setDarkMode(enabled: Boolean): Unit = unsupported("setDarkMode")
 
     private fun input(vararg arguments: String) {

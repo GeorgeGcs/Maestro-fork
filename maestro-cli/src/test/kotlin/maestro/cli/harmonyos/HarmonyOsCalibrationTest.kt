@@ -41,6 +41,58 @@ class HarmonyOsCalibrationTest {
         masks: Boolean = false,
     ) = calibration.analyze(baseline, normal, changed, threshold, masks)
 
+    private val profile get() = root.resolve("expected.png.regions.json")
+
+    private fun writeProfile(include: String = "[0,0,10,1]", ignored: String = "[[0,0,3,1],[2,0,3,1]]") {
+        val hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+            .digest(Files.readAllBytes(root.resolve(baseline))))
+        Files.writeString(profile, """{"version":1,"imageSha256":"$hash","width":10,"height":10,
+            "include":$include,"ignore":$ignored}""")
+    }
+
+    private fun selected() = calibration.analyze(baseline, listOf(good), listOf(bad), "90", masks = true, useRegions = true)
+
+    @Test fun overlappingMasksAffectTheDenominatorTheThresholdAndTheDiffOnlyOnce() {
+        writeProfile()
+        val result = selected()
+        assertThat(result.comparedPixels).isEqualTo(5)
+        assertThat(result.regionsSha256).hasLength(64)
+        assertThat(result.samples.map { it.matchPercent }).containsExactly(100.0, 60.0).inOrder()
+        assertThat(result.samples.map { it.differentPixels }).containsExactly(0L, 2L).inOrder()
+        val diff = ImageIO.read(checkNotNull(result.samples[1].maskPng).inputStream())
+        for (y in 0..9) for (x in 0..9) {
+            assertThat(diff.raster.getSample(x, y, 0)).isEqualTo(if (y == 0 && x in 5..6) 1 else 0)
+        }
+        assertThat(run().samples.map { it.matchPercent }).containsExactly(95.0, 93.0).inOrder()
+        assertThat(run().comparedPixels).isNull()
+    }
+
+    @Test fun invalidOrStaleSelectionsCannotSilentlyPassAnAssertion() {
+        fun rejected() {
+            assertThat(assertThrows<CalibrationProblem> { selected() }.code).isEqualTo("REGIONS")
+        }
+        rejected()
+        for (invalid in listOf("[0,0,11,1]", "[0,0,0,1]", "[-1,0,3,1]", "[0,0,1.2,1]", "[0,0,999999999999,1]")) {
+            writeProfile(include = invalid, ignored = "[]")
+            rejected()
+        }
+        for (invalid in listOf("[[0,0,10,1]]", "[[9,0,2,1]]", "[[0,1,5,1]]", "null",
+            List(33) { "[0,0,1,1]" }.joinToString(",", "[", "]"))) {
+            writeProfile(ignored = invalid)
+            rejected()
+        }
+        writeProfile()
+        val text = Files.readString(profile)
+        for (invalid in listOf(text + "{}", text.replaceFirst("{", """{"version":1,"""), text + " ".repeat(8192),
+            text.replaceFirst("{", """{"unk":0,"""), text.replace("10,", "9,"))) {
+            Files.writeString(profile, invalid)
+            rejected()
+        }
+        Files.writeString(profile, text)
+        image("expected.png", 1)
+        rejected()
+    }
+
     @Test fun dispatchStaysOfflineEvenWithAnInvalidOption() {
         assertThat(isOfflineFlowCheck(arrayOf("harmonyos-calibrate", "--unknown"))).isTrue()
         assertThat(isOfflineFlowCheck(arrayOf("test", "--", "harmonyos-calibrate"))).isFalse()

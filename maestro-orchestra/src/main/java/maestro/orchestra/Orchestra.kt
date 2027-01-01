@@ -941,6 +941,17 @@ class Orchestra(
                     "Create it at one of the searched locations above."
             )
 
+        val regionInput = try {
+            if (harmony && ScreenshotRegions.required()) ScreenshotRegions.load(expectedFile.toPath()) else null
+        } catch (e: Exception) {
+            throw MaestroException.AssertionFailure(
+                message = "Invalid screenshot comparison area: ${e.message}",
+                hierarchyRoot = maestro.viewHierarchy().root,
+                debugMessage = "Check the .regions.json file next to the reference PNG before rerunning.",
+            )
+        }
+        val regions = regionInput?.first
+        regions?.let { executingCommands.lastOrNull()?.transport?.visualRegion(it.comparedPixels, it.width * it.height, it.profileSha256) }
         val cropOn = command.cropOn
         val cropBounds = if (cropOn != null) {
             val elementResult = findElement(cropOn, optional = command.optional)
@@ -961,7 +972,8 @@ class Orchestra(
             ImageIO.read(file)
         }
 
-        val expectedImage: BufferedImage = ImageIO.read(expectedFile) ?: throw MaestroException.AssertionFailure(
+        val expectedImage: BufferedImage = (if (regionInput == null) ImageIO.read(expectedFile)
+            else ImageIO.read(regionInput.second.inputStream())) ?: throw MaestroException.AssertionFailure(
             message = "Failed to read image file: ${expectedFile.absolutePath}. Unsupported image format or file could not be read.",
             hierarchyRoot = maestro.viewHierarchy().root,
             debugMessage = "The assertScreenshot command requires a valid image file. Supported formats include PNG, JPEG, GIF, BMP, TIFF, and WBMP. The file at ${expectedFile.absolutePath} could not be read."
@@ -969,8 +981,8 @@ class Orchestra(
 
         val diffLocation: String?
         val result = if (harmony) {
-            val comparison = ScreenshotMatch.evaluate(expectedImage, actualImage, thresholdPercentage)
-            diffLocation = artifactsGenerator.captureFailedComparison(expectedImage, actualImage, comparison)?.absolutePath
+            val comparison = ScreenshotMatch.evaluate(expectedImage, actualImage, thresholdPercentage, regions = regions)
+            diffLocation = artifactsGenerator.captureFailedComparison(expectedImage, actualImage, comparison, regions)?.absolutePath
             comparison
         } else {
             val bundledDiff = artifactsGenerator.allocateScreenshotDiff()

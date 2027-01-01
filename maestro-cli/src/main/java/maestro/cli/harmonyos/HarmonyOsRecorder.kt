@@ -112,7 +112,8 @@ internal class HarmonyOsRecorder(
     }
     private val mapper = jacksonObjectMapper()
     private data class Snapshot(val id: String, val root: TreeNode, val comparison: TreeNode,
-        val width: Int, val height: Int, val nodes: Map<String, TreeNode>, val excludedBounds: List<Bounds>, val editor: Boolean)
+        val width: Int, val height: Int, val nodes: Map<String, TreeNode>, val excludedBounds: List<Bounds>, val editor: Boolean,
+        val scopeNodes: Set<String>)
     private data class ScopedHierarchy(val comparison: TreeNode, val excludedIds: Set<String>, val excludedBounds: List<Bounds>)
     private var current: Snapshot? = null
     private var watched: HarmonyOsSelectorWatch? = null
@@ -208,9 +209,11 @@ internal class HarmonyOsRecorder(
         }
         budget.stage = "encode"
         val nodes = linkedMapOf<String, TreeNode>()
+        val scopeNodes = mutableSetOf<String>()
         val output = mutableListOf<Map<String, Any?>>()
-        fun visit(node: TreeNode, id: String, parentId: String?, parentBundle: String?) {
+        fun visit(node: TreeNode, id: String, parentId: String?, parentBundle: String?, inWeb: Boolean) {
             if (id in scoped.excludedIds) return
+            val web = inWeb || node.attributes["class"] == "Web"
             val bundle = node.attributes["bundleName"]?.takeIf(String::isNotBlank) ?: parentBundle
             val element = node.toUiElementOrNull()
             var parent = parentId
@@ -227,19 +230,20 @@ internal class HarmonyOsRecorder(
                     if (preview) {
                         // Suggestions may only use the selected app. Do not expose other bundle names.
                         put("inApp", bundle == config.appId)
+                        if (!web && bundle == config.appId && node.attributes["visible"] != "false") scopeNodes += id
                         node.attributes["accessibilityText"]?.let { put("accessibilityText", it) }
                         node.attributes["error"]?.let { put("error", it) }
                     }
                 }
                 parent = id
             }
-            node.children.forEachIndexed { index, child -> visit(child, "$id.$index", parent, bundle) }
+            node.children.forEachIndexed { index, child -> visit(child, "$id.$index", parent, bundle, web) }
         }
-        visit(before, "0", null, null)
+        visit(before, "0", null, null, false)
         val id = UUID.randomUUID().toString()
         val screenshot = Base64.getEncoder().encodeToString(screen.png)
         budget.remaining()
-        val captured = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds, preview)
+        val captured = Snapshot(id, before, scoped.comparison, screen.width, screen.height, nodes, scoped.excludedBounds, preview, scopeNodes)
         current = captured
         return mutableMapOf<String, Any>(
             "snapshotId" to id, "width" to screen.width, "height" to screen.height,
@@ -249,6 +253,7 @@ internal class HarmonyOsRecorder(
             if (preview) {
                 put("selectorPreviewVersion", 1)
                 put("selectorWatchVersion", 1)
+                put("scopedSelectorVersion", 1)
                 watched?.let { put("selectorHealth", compare(captured, it)) }
                 driver.lastLayout?.let { put("layout", it) }
                 webPreview.describe(before)?.let { put("webContext", it) }
@@ -273,7 +278,7 @@ internal class HarmonyOsRecorder(
     // might also match. Never ask the device for a second layout to populate the panel.
     private fun compare(snapshot: Snapshot, watch: HarmonyOsSelectorWatch): Map<String, Any> =
         watch.compare(snapshot.id, snapshot.root, config.appId, snapshot.nodes,
-            matching(watch.field, watch.pattern, snapshot.root.aggregate()))
+            matches(watch.field, watch.pattern, snapshot.root, watch.parentPattern))
 
     override fun watchSelector(parameters: JsonNode): Any {
         val snapshot = requireSnapshot(parameters.requiredText("snapshotId"))
@@ -286,13 +291,14 @@ internal class HarmonyOsRecorder(
             watched = null
             return mapOf("snapshotId" to snapshot.id, "cleared" to true)
         }
-        parameters.onlyFields("snapshotId", "nodeId", "selectorSource")
+        parameters.onlyFields("snapshotId", "nodeId", "selectorSource", "parentNodeId")
         val path = parameters.requiredText("nodeId")
         val node = snapshot.nodes[path] ?: throw RecorderError("INVALID_PARAMS", "Unknown node in this snapshot.")
         val source = parameters.requiredText("selectorSource")
         // Rebuild the exact literal in the CLI. Never accept a caller-supplied regex or YAML.
-        val (field, pattern) = selector(node, snapshot.root.aggregate(), source)
-        val watch = HarmonyOsSelectorWatch.start(field, source, pattern, snapshot.root, config.appId, node)
+        val choice = selected(snapshot, path, node, source, parameters)
+        val watch = HarmonyOsSelectorWatch.start(choice.field, source, choice.pattern, snapshot.root,
+            config.appId, node, choice.parentPattern)
         val result = compare(snapshot, watch)
         watched = watch
         return result
@@ -316,6 +322,9 @@ internal class HarmonyOsRecorder(
         }
         return mapOf(
             "snapshotId" to snapshotId, "nodeId" to nodeId, "candidates" to choices,
+            "scoped" to scoped(snapshot, nodeId, target).map {
+                mapOf("source" to it.source, "parentNodeId" to it.parentNodeId)
+            },
             "accessibility" to driver.accessibilityLayout,
         )
     }
@@ -563,22 +572,23 @@ internal class HarmonyOsRecorder(
         }
         val nodeId = p.requiredText("nodeId")
         val snapshot = requireSnapshot(snapshotId)
-        if (snapshot.editor) p.onlyFields("type", "snapshotId", "nodeId", "selectorSource")
+        if (snapshot.editor) p.onlyFields("type", "snapshotId", "nodeId", "selectorSource", "parentNodeId")
         else p.onlyFields("type", "snapshotId", "nodeId")
         val node = snapshot.nodes[nodeId] ?: throw RecorderError("INVALID_PARAMS", "Unknown node in this snapshot.")
         if (type == "tapOn" && node.enabled == false) throw RecorderError("INVALID_PARAMS", "The selected node is disabled.")
-        val selector = selector(node, snapshot.root.aggregate(), p.optionalText("selectorSource"))
+        val selector = selected(snapshot, nodeId, node, p.optionalText("selectorSource"), p)
         return {
             val refreshed = checkFresh(snapshot)
             // Use the same Maestro filter as the generated YAML, including hint matching.
-            val matches = matching(selector.first, selector.second, refreshed.aggregate())
+            val matches = matches(selector.field, selector.pattern, refreshed, selector.parentPattern)
             // checkFresh already compared the tree's structure and all selector and hit-test fields.
             // Bind the single match to the same node path, including when a Web document reissued its handles.
             val atPath = nodeId.split('.').drop(1).fold(refreshed) { parent, index -> parent.children[index.toInt()] }
             if (matches.singleOrNull() !== atPath) {
                 throw RecorderError("STALE_SNAPSHOT", "The selected control changed. Refresh and select it again.")
             }
-            "$type:\n  ${selector.first}: ${literal(selector.second)}" +
+            "$type:\n  ${selector.field}: ${literal(selector.pattern)}" +
+                (selector.parentPattern?.let { "\n  childOf:\n    id: ${literal(it)}" } ?: "") +
                 if (type == "tapOn") "\n  retryTapIfNoChange: false" else ""
         }
     }
@@ -626,7 +636,59 @@ internal class HarmonyOsRecorder(
         return ScopedHierarchy(comparison, excludedIds, excludedBounds)
     }
 
-    private data class Candidate(val field: String, val source: String, val pattern: String)
+    private data class Candidate(
+        val field: String, val source: String, val pattern: String,
+        val parentNodeId: String? = null, val parentPattern: String? = null,
+    )
+
+    // Resolve only real ancestors in this editor snapshot. Do not synthesize indexes, accept
+    // caller-supplied selector text, or fall back to a global match when the scope disappears.
+    private fun scoped(snapshot: Snapshot, nodeId: String, target: TreeNode): List<Candidate> {
+        if (!snapshot.editor || nodeId !in snapshot.scopeNodes) return emptyList()
+        val all = snapshot.root.aggregate()
+        val pending = candidates(target).filter { candidate ->
+            val hits = matching(candidate.field, candidate.pattern, all)
+            hits.size > 1 && hits.any { it === target }
+        }.toMutableList()
+        if (pending.isEmpty()) return emptyList()
+        val result = mutableListOf<Candidate>()
+        var path = nodeId
+        repeat(12) {
+            path = path.substringBeforeLast('.', "")
+            if (path.isEmpty() || pending.isEmpty()) return result
+            val parent = snapshot.nodes[path] ?: return@repeat
+            if (path !in snapshot.scopeNodes) return result
+            val id = parent.attributes["resource-id"] ?: return@repeat
+            if (!containerId.matches(id) || transient.containsMatchIn(id)) return@repeat
+            val pattern = Pattern.quote(id)
+            if (matching("id", pattern, all).singleOrNull() !== parent) return@repeat
+            val local = parent.aggregate()
+            for (candidate in pending.toList()) {
+                if (matching(candidate.field, candidate.pattern, local).singleOrNull() === target) {
+                    result.add(candidate.copy(parentNodeId = path, parentPattern = pattern))
+                    pending.remove(candidate)
+                }
+            }
+        }
+        return result
+    }
+
+    private val containerId = Regex("""[\p{L}_][\p{L}\p{N}_.:-]{0,127}""")
+    private val transient = Regex("""(?i)(?:^|[.:_-])(?:[0-9a-f]{24,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|1\d{12})(?:$|[.:_-])""")
+
+    private fun matches(field: String, pattern: String, root: TreeNode, parent: String?): List<TreeNode> {
+        if (parent == null) return matching(field, pattern, root.aggregate())
+        val parents = matching("id", parent, root.aggregate())
+        // A missing/ambiguous container is never a unique selection, even if one child still matches.
+        return if (parents.size == 1) matching(field, pattern, parents.single().aggregate()) else parents
+    }
+
+    private fun selected(snapshot: Snapshot, nodeId: String, node: TreeNode, source: String?, p: JsonNode): Candidate {
+        if (!p.has("parentNodeId")) return selector(node, snapshot.root.aggregate(), source)
+        val container = p.requiredText("parentNodeId")
+        return scoped(snapshot, nodeId, node).singleOrNull { it.source == source && it.parentNodeId == container }
+            ?: throw RecorderError("AMBIGUOUS_SELECTOR", "The parent and control must uniquely match in the selected application.")
+    }
 
     private fun candidates(node: TreeNode): List<Candidate> = buildList {
         fun offer(field: String, source: String) {
@@ -642,11 +704,11 @@ internal class HarmonyOsRecorder(
         if (driver.accessibilityLayout) offer("text", "accessibilityText")
     }
 
-    private fun selector(node: TreeNode, nodes: List<TreeNode>, source: String?): Pair<String, String> {
+    private fun selector(node: TreeNode, nodes: List<TreeNode>, source: String?): Candidate {
         for (candidate in candidates(node)) {
             if (source != null && source != candidate.source) continue
             val matches = matching(candidate.field, candidate.pattern, nodes)
-            if (matches.singleOrNull() === node) return candidate.field to candidate.pattern
+            if (matches.singleOrNull() === node) return candidate
         }
         throw RecorderError("AMBIGUOUS_SELECTOR", "No unique ID or text identifies this control. Select another node or explicitly choose a coordinate tap.")
     }

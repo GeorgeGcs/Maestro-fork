@@ -292,6 +292,82 @@ class HarmonyOsRecorderTest {
     }
 
     @Test
+    fun `a repeated control uses its uniquely identified container and survives reordering`() =
+        fixture { recorder, device, _ ->
+            fun show(vararg ids: String): JsonNode {
+                device.queryTree = {
+                    TreeNode(mutableMapOf("bundleName" to "org.example.recorder", "bounds" to "[0,0][80,120]"),
+                        ids.mapIndexed { index, id ->
+                            val y = index * 36
+                            TreeNode(mutableMapOf("resource-id" to id, "bounds" to "[0,$y][80,${y+34}]"),
+                                listOf(TreeNode(mutableMapOf("bounds" to "[5,${y+4}][65,${y+29}]",
+                                    "resource-id" to "order.open", "text" to "查看", "class" to "Button"))))
+                        })
+                }
+                return json(recorder.previewSnapshot())
+            }
+            val initial = show("orderA", "orderB")
+            assertThat(initial["scopedSelectorVersion"].asInt()).isEqualTo(1)
+            fun request(frame: JsonNode, parent: String = "0.1") = mapOf("snapshotId" to frame["snapshotId"],
+                "nodeId" to "0.1.0", "selectorSource" to "resource-id", "parentNodeId" to parent)
+            val reads = device.reads
+            val scoped = json(recorder.previewSelector(initial["snapshotId"].asText(), "0.1.0"))["scoped"]
+            assertThat(scoped.map { it["source"].asText() }).containsExactly("resource-id", "text")
+            assertThat(scoped.first()["parentNodeId"].asText()).isEqualTo("0.1")
+            assertThat(json(recorder.watchSelector(json(request(initial))))["status"].asText()).isEqualTo("UNIQUE")
+            assertThat(device.reads).isEqualTo(reads)
+            val moved = show("orderB", "orderA")["selectorHealth"]
+            assertThat(moved["status"].asText()).isEqualTo("UNIQUE")
+            assertThat(moved["moved"].asBoolean()).isTrue()
+            assertThat(show("orderA", "orderC")["selectorHealth"]["status"].asText()).isEqualTo("MISSING")
+            assertThat(show("orderB", "orderB")["selectorHealth"]["status"].asText()).isEqualTo("AMBIGUOUS")
+            for (type in listOf("assertVisible", "tapOn")) {
+                val frame = show("orderA", "orderB")
+                val action = json(request(frame) + ("type" to type))
+                val result = json(recorder.action(action))
+                val yaml = result["yaml"].asText()
+                for (field in listOf("childOf:", "orderB", "order.open")) assertThat(yaml).contains(field)
+                assertThat(yaml).doesNotContain("orderA")
+            }
+            assertThat(device.commands.count { it.take(3) == listOf("uitest", "uiInput", "click") }).isEqualTo(1)
+            for (id in listOf("ORDERa", "tmp.1700000000000", "Button(2)@0xabcdef", "42")) {
+                val frame = show("orderA", id)
+                assertThat(json(recorder.previewSelector(frame["snapshotId"].asText(), "0.1.0"))["scoped"].size()).isEqualTo(0)
+                assertThat(assertThrows<RecorderError> { recorder.action(json(request(frame) + ("type" to "tapOn"))) }.code)
+                    .isEqualTo("AMBIGUOUS_SELECTOR")
+            }
+            val forged = request(show("orderA", "orderB"), "0.0")
+            assertThrows<RecorderError> { recorder.action(json(forged + ("type" to "tapOn"))) }
+            val agent = json(recorder.snapshot())
+            assertThat(agent.has("scopedSelectorVersion")).isFalse()
+            assertThrows<RecorderError> { recorder.action(json(request(agent) + ("type" to "tapOn"))) }
+            assertThat(device.commands.count { it.take(3) == listOf("uitest", "uiInput", "click") }).isEqualTo(1)
+        }
+
+    @Test
+    fun `hidden duplicates and unbounded web hosts do not permit a scoped selector`() =
+        fixture { recorder, device, _ ->
+            for (mode in listOf("child", "parent", "web", "wrongApp")) {
+                val label = TreeNode(mutableMapOf("text" to "Open", "bounds" to "[4,4][45,20]"))
+                val group = TreeNode(mutableMapOf("resource-id" to "orderB", "bounds" to "[2,2][60,38]"),
+                    // Unbounded leaves are clipped by ViewHierarchy. An unbounded parent with a
+                    // visible child remains searchable even though the editor cannot highlight it.
+                    listOf(label) + if (mode == "child") listOf(TreeNode(mutableMapOf("text" to "OPEN"),
+                        listOf(TreeNode(mutableMapOf("bounds" to "[46,5][55,18]"))))) else emptyList())
+                device.queryTree = { TreeNode(mutableMapOf("bundleName" to "org.example.recorder",
+                    "bounds" to "[0,0][80,120]"), listOf(
+                    TreeNode(mutableMapOf("class" to if (mode == "web") "Web" else "Column",
+                        "bundleName" to if (mode == "wrongApp") "other.example" else "org.example.recorder"), listOf(group)),
+                    TreeNode(mutableMapOf("text" to "Open", "bounds" to "[4,50][45,70]",
+                        "resource-id" to if (mode == "parent") "pkg/orderB" else "other"))
+                )) }
+                val frame = json(recorder.previewSnapshot())
+                val preview = json(recorder.previewSelector(frame["snapshotId"].asText(), "0.0.0.0"))
+                assertThat(preview["scoped"].size()).isEqualTo(0)
+            }
+        }
+
+    @Test
     fun `node tap uses a literal unique selector and executes only once`() = fixture { recorder, device, _ ->
         val snapshot = json(recorder.snapshot())
         val result = json(recorder.action(nodeAction("tapOn", snapshot, "0.1")))

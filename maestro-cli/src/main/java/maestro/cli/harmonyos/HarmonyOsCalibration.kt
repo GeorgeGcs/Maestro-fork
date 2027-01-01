@@ -2,6 +2,7 @@ package maestro.cli.harmonyos
 
 import com.fasterxml.jackson.annotation.JsonInclude
 import maestro.orchestra.measureScreenshot
+import maestro.orchestra.ScreenshotRegions
 import maestro.orchestra.screenshotThreshold
 import maestro.utils.FileAccessScope
 import java.awt.image.BufferedImage
@@ -35,6 +36,8 @@ internal data class CalibrationReport(
     val currentSeparates: Boolean,
     val protocol: String = "maestro.harmonyos.calibration",
     val schemaVersion: Int = 1,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL) val comparedPixels: Int? = null,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL) val regionsSha256: String? = null,
 )
 
 /** Explicitly labelled samples from one environment. No comparison is made across sizes or crops. */
@@ -48,6 +51,7 @@ internal class HarmonyOsCalibration(root: Path) {
         changed: List<Path>,
         rawThreshold: String,
         masks: Boolean = false,
+        useRegions: Boolean = false,
     ): CalibrationReport {
         val threshold = screenshotThreshold(rawThreshold)
             ?: throw CalibrationProblem("THRESHOLD", message = "Threshold must be a finite percentage between 0 and 100.")
@@ -56,7 +60,16 @@ internal class HarmonyOsCalibration(root: Path) {
         }
         val checks = ScreenshotChecks()
         val seen = mutableListOf<Path>()
-        val (reference, expected) = load(baseline, checks, seen)
+        val profile = try {
+            if (useRegions || ScreenshotRegions.required()) {
+                val path = scope.resolve(base, baseline.toString())
+                ScreenshotRegions.load(path)
+            } else null
+        } catch (_: Exception) {
+            throw CalibrationProblem("REGIONS", message = "Check the region definition next to the reference PNG.")
+        }
+        val regions = profile?.first
+        val (reference, expected) = load(baseline, checks, seen, profile?.second)
         var maskBytes = 0
         fun sample(group: String, path: Path): CalibrationSample {
             val (file, actual) = load(path, checks, seen)
@@ -65,7 +78,7 @@ internal class HarmonyOsCalibration(root: Path) {
                     throw CalibrationProblem("SIZE_MISMATCH", file,
                         "Expected ${expected.width}x${expected.height}, found ${actual.width}x${actual.height}.")
                 }
-                val result = measureScreenshot(expected, actual, threshold, masks)
+                val result = measureScreenshot(expected, actual, threshold, masks, regions)
                 val png = result.mask?.let { mask ->
                     try {
                         val bytes = ByteArrayOutputStream()
@@ -90,13 +103,14 @@ internal class HarmonyOsCalibration(root: Path) {
             val ceiling = bad.maxOf { it.matchPercent }
             val range = if (ceiling < floor) CalibrationRange(ceiling, floor) else null
             return CalibrationReport(reference, expected.width, expected.height, threshold, good + bad, range,
-                good.all { it.matched } && bad.none { it.matched })
+                good.all { it.matched } && bad.none { it.matched }, comparedPixels = regions?.comparedPixels,
+                regionsSha256 = regions?.profileSha256)
         } finally {
             expected.flush()
         }
     }
 
-    private fun load(path: Path, checks: ScreenshotChecks, seen: MutableList<Path>): Pair<String, BufferedImage> {
+    private fun load(path: Path, checks: ScreenshotChecks, seen: MutableList<Path>, bound: ByteArray? = null): Pair<String, BufferedImage> {
         val file = base.resolve(path).normalize()
         val real = scope.resolveOrNull(base, file.toString())
         val name = if (file.startsWith(base)) base.relativize(file).joinToString("/") else ""
@@ -110,7 +124,7 @@ internal class HarmonyOsCalibration(root: Path) {
         seen.add(real)
         var image: BufferedImage? = null
         val verdict = try {
-            checks.png(real) { image = it }
+            checks.png(real, bound) { image = it }
         } catch (_: Exception) {
             ScreenshotChecks.Result.INVALID
         }

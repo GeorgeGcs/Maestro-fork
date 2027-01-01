@@ -18,6 +18,8 @@ class HarmonyOsAgentCapabilitiesTest {
         var calls = 0
         val shell = mutableListOf<List<String>>()
         var bundle = ""
+        var themeApi = "22"
+        var themeInfo = ""
         var rpcListener: Boolean? = null
         override fun layoutRpcListener(deviceId: String) = rpcListener
         override fun devices(): List<String> { calls++; discoveryFailure?.let { throw it }; return targets }
@@ -26,6 +28,8 @@ class HarmonyOsAgentCapabilitiesTest {
             assertEquals("test-target", deviceId)
             shell += arguments
             return when (arguments) {
+                listOf("param", "get", "const.ohos.apiversion") -> themeApi
+                listOf("bm", "dump", "-n", "org.harmonypanda.maestro.themeprobe") -> themeInfo
                 listOf("which", "uitest") -> "/system/bin/uitest"
                 listOf("which", "mediatool") -> "/system/bin/mediatool"
                 listOf("bm", "dump", "-n", "com.example.demo") -> bundle
@@ -36,6 +40,33 @@ class HarmonyOsAgentCapabilitiesTest {
 
     private fun preflight(probe: Probe, json: String = """{"deviceId":"test-target","commands":["takeScreenshot"]}""") =
         mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(HarmonyOsAgentCapabilities(probe).preflight(mapper.readTree(json)))
+
+    @Test fun `system theme checks never launch the helper during preflight`() {
+        val probe = Probe()
+        val request = mapper.readTree("""{"deviceId":"test-target","commands":["assertDarkMode","assertLightMode"]}""")
+        fun code(enabled: Boolean): String {
+            val capabilities = HarmonyOsAgentCapabilities(probe, themeProbeEnabled = enabled)
+            return mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(capabilities.preflight(request))["checks"]
+                .single { it["name"].asText() == "themeProbe" }["code"].asText()
+        }
+        assertEquals("THEME_PROBE_DISABLED", code(false))
+        assertFalse(probe.shell.any { it.first() == "bm" })
+        probe.themeApi = "19"
+        assertEquals("THEME_API_UNSUPPORTED", code(true))
+        probe.themeApi = "20"
+        assertEquals("PRECONDITION_UNKNOWN", code(true))
+        probe.themeInfo = """{"name":"org.harmonypanda.maestro.themeprobe","versionCode":1000000,
+            "applicationInfo":{"debug":true,"appProvisionType":"debug"},"hapModuleInfos":[{"moduleName":"entry"}]}"""
+        assertEquals("THEME_PROBE_DISCOVERED", code(true))
+        probe.lock = HarmonyOsSessionSupport.DeviceLockStatus.BUSY
+        probe.shell.clear()
+        assertEquals("PRECONDITION_UNKNOWN", code(true))
+        assertTrue(probe.shell.isEmpty())
+        val key = "MAESTRO_HARMONYOS_THEME_PROBE"
+        assertFalse(HarmonyOsSessionSupport.driverConfig(emptyMap()).themeProbe)
+        assertTrue(HarmonyOsSessionSupport.driverConfig(mapOf(key to "true")).themeProbe)
+        assertThrows(Exception::class.java) { HarmonyOsSessionSupport.driverConfig(mapOf(key to "test")).themeProbe }
+    }
 
     @Test fun `describe does not contact devices and does not claim verification`() {
         val probe = Probe()

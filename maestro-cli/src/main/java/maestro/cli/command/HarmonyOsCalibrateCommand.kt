@@ -33,10 +33,13 @@ class HarmonyOsCalibrateCommand : Callable<Int> {
     @CommandLine.Option(names = ["--diffs"], description = ["Include base64-encoded PNG masks. White pixels count as changes."])
     private var diffs = false
 
+    @CommandLine.Option(names = ["--regions"], description = ["Require the <baseline>.regions.json pixel selection."])
+    private var regions = false
+
     override fun call(): Int {
         val mapper = jacksonObjectMapper()
         val report = try {
-            HarmonyOsCalibration(root).analyze(baseline, normal, changed, threshold, diffs)
+            HarmonyOsCalibration(root).analyze(baseline, normal, changed, threshold, diffs, regions)
         } catch (e: CalibrationProblem) {
             System.err.println(mapper.writeValueAsString(mapOf("code" to e.code, "file" to e.file, "message" to e.message)))
             return 2

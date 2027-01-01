@@ -5,6 +5,7 @@ import maestro.KeyCode
 import maestro.harmonyos.driver.HarmonyOSCommandInputs
 import maestro.cli.session.HarmonyOsSessionSupport
 import maestro.harmonyos.driver.HarmonyOSBundleMetadata
+import maestro.harmonyos.driver.HarmonyOSThemeProbe
 import maestro.harmonyos.driver.HdcHarmonyOSDevice
 import maestro.harmonyos.hdc.HdcClient
 import java.time.Duration
@@ -31,6 +32,7 @@ internal class HarmonyOsAgentCapabilities(
     private val probe: AgentEnvironmentProbe = HdcAgentEnvironmentProbe(),
     private val recordingEnabled: Boolean = System.getenv("MAESTRO_HARMONYOS_RECORDING") == "huawei-system",
     private val hostRecordingSelected: Boolean = System.getenv("MAESTRO_HARMONYOS_RECORDING") == "host-frames",
+    private val themeProbeEnabled: Boolean = System.getenv(HarmonyOSThemeProbe.SETTING)?.trim() == "true",
 ) {
     private data class Command(val name: String, val implementation: String, val recorder: Boolean = false,
         val screen: Boolean = true, val application: Boolean = false, val recording: Boolean = false)
@@ -46,6 +48,7 @@ internal class HarmonyOsAgentCapabilities(
                     if (command.application) add("app_installed")
                     if (command.name == "launchApp") add("ability_configured")
                     if (command.name == "setOrientation") add("uitest_rpc_available")
+                    if (command.name in THEME_COMMANDS) add("api_20_debug_theme_probe")
                     if (command.name == "addMedia") add("gallery_import_available")
                     if (command.name == "setPermissions") add("api_26_debug_app_permission")
                     if (command.recording) {
@@ -135,6 +138,25 @@ internal class HarmonyOsAgentCapabilities(
             }
         }
 
+        if (requested.any { it in THEME_COMMANDS }) {
+            if (!themeProbeEnabled) {
+                check("themeProbe", "failed", "THEME_PROBE_DISABLED",
+                    "Verify the optional debug helper and set ${HarmonyOSThemeProbe.SETTING}=true.")
+            } else {
+                val api = read(listOf("param", "get", "const.ohos.apiversion"))?.toIntOrNull()
+                when {
+                    api == null -> check("themeProbe", "unknown", "PRECONDITION_UNKNOWN",
+                        "Could not verify the system theme API level.")
+                    api < 20 -> check("themeProbe", "failed", "THEME_API_UNSUPPORTED",
+                        "Reading the system theme requires API 20 or later.")
+                    read(HarmonyOSThemeProbe.metadataCommand)?.let(HarmonyOSThemeProbe::installed) == true ->
+                        check("themeProbe", "passed", "THEME_PROBE_DISCOVERED",
+                            "The debug helper is installed. Only the Flow will run it and verify the response.")
+                    else -> check("themeProbe", "unknown", "PRECONDITION_UNKNOWN",
+                        "The expected debug theme helper was not confirmed.")
+                }
+            }
+        }
         if ("setOrientation" in requested) check("rotationBackend", "unknown", "PRECONDITION_UNKNOWN",
             "Rotation requires an active UITest RPC endpoint and a rotatable foreground application.")
         if ("addMedia" in requested) {
@@ -261,6 +283,7 @@ internal class HarmonyOsAgentCapabilities(
     }
 
     companion object {
+        private val THEME_COMMANDS = setOf("assertDarkMode", "assertLightMode")
         private val LAYOUT_COMMANDS = setOf("tapOn", "longPressOn", "assertVisible", "assertNotVisible",
             "scrollUntilVisible", "extendedWaitUntil", "setOrientation")
         val METHODS = listOf("agent.describe", "agent.preflight", "agent.connect", "agent.session", "agent.snapshot",
@@ -286,7 +309,7 @@ internal class HarmonyOsAgentCapabilities(
             Command("clearKeychain", "unsupported"), Command("travel", "unsupported"),
             Command("setAirplaneMode", "unsupported"), Command("toggleAirplaneMode", "unsupported"),
             Command("setDarkMode", "unsupported"), Command("toggleDarkMode", "unsupported"),
-            Command("assertDarkMode", "unsupported"), Command("assertLightMode", "unsupported"),
+            Command("assertDarkMode", "experimental", screen = false), Command("assertLightMode", "experimental", screen = false),
         )
 
         // Maestro also has host-only commands and aliases. Absence from this list does not

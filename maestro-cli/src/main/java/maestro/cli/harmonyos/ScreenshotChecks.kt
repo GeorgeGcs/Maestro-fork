@@ -1,5 +1,6 @@
 package maestro.cli.harmonyos
 
+import maestro.orchestra.ScreenshotRegions
 import java.awt.image.BufferedImage
 import java.awt.image.RasterFormatException
 import java.io.IOException
@@ -7,6 +8,8 @@ import java.nio.file.Path
 import java.util.zip.CRC32
 import javax.imageio.ImageIO
 import javax.imageio.stream.FileImageInputStream
+import javax.imageio.stream.ImageInputStream
+import javax.imageio.stream.MemoryCacheImageInputStream
 
 /** Per-report budget. Cache verdicts, never file handles or pixel buffers. */
 internal class ScreenshotChecks(
@@ -16,6 +19,15 @@ internal class ScreenshotChecks(
     enum class Result { VALID, INVALID, HEADER_ONLY }
 
     private val results = mutableMapOf<Path, Result>()
+
+    private val verified = mutableSetOf<Path>()
+
+    fun verifyRegions(path: Path) {
+        if (path !in verified) {
+            ScreenshotRegions.load(path)
+            verified.add(path)
+        }
+    }
 
     fun inspect(path: Path): Result = results.getOrPut(path) {
         // Keep opening errors (for example access denied) distinct from a corrupt image.
@@ -36,15 +48,20 @@ internal class ScreenshotChecks(
 
     // The decoder alone can accept truncated PNGs and does not check all CRCs. A calibration
     // sample must be a complete static image. Use the same file descriptor for both passes.
-    fun png(path: Path, accept: (BufferedImage) -> Unit): Result =
-        FileImageInputStream(path.toFile()).use { input ->
+    fun png(path: Path, bound: ByteArray? = null, accept: (BufferedImage) -> Unit): Result {
+        val source = if (bound == null) FileImageInputStream(path.toFile())
+        else object : MemoryCacheImageInputStream(bound.inputStream()) {
+            override fun length() = bound.size.toLong()
+        }
+        return source.use { input ->
             if (input.length() > MAX_FILE_BYTES || input.length() > remainingBytes) return Result.HEADER_ONLY
             if (!validPng(input)) return Result.INVALID
             input.seek(0)
             decode(input, accept)
         }
+    }
 
-    private fun validPng(input: FileImageInputStream): Boolean {
+    private fun validPng(input: ImageInputStream): Boolean {
         if (input.length() < 57 || input.readLong() != 0x89504e470d0a1a0aUL.toLong()) return false
         val buffer = ByteArray(8192)
         val crc = CRC32()
@@ -77,7 +94,7 @@ internal class ScreenshotChecks(
         return false
     }
 
-    private fun decode(input: FileImageInputStream, accept: ((BufferedImage) -> Unit)? = null): Result {
+    private fun decode(input: ImageInputStream, accept: ((BufferedImage) -> Unit)? = null): Result {
         val reader = ImageIO.getImageReaders(input).asSequence().firstOrNull() ?: return Result.INVALID
         try {
             reader.setInput(input, true, true)
